@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 这是「合并清单」：请把下面这些权限合并进 flutter create 生成的
+     android/app/src/main/AndroidManifest.xml 的 <manifest> 里（不要整份覆盖，
+     会丢 Flutter 的 <application><activity> 等节点）。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 访问局域网 / 电脑服务，必须 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 允许 UDP 广播（自动发现电脑，热点场景用） -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- 保存图片到相册（Android 13+ 用 media 权限；代码用 gal 插件自动申请） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- 选文件用（SAF 不需要存储权限，由系统文件选择器负责） -->
+
+    <application
+        android:label="Phone Bridge"
+        android:usesCleartextTraffic="true">
+        <!-- usesCleartextTraffic=true 允许 http 访问局域网 IP；
+             flutter 生成的 application 节点若没有这个属性，补上这一行即可 -->
+    </application>
+</manifest>

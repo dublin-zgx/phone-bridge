@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Phone Bridge - 电脑端中转服务
+
+只负责把手机发来的文件落到本机文件夹，不做云存储、不依赖外网。
+能力：
+  1) 目标机连通性探测 /api/ping —— 手机先确认「目的主机在不在、是不是它」
+  2) 自定义保存路径 —— 手机端可查看/修改电脑上的目标文件夹
+  3) 上传落盘（小文件直传、大文件分块）
+运行：python bridge_server.py
+"""
+
+import argparse
+import hashlib
+import json
+import mimetypes
+import os
+import platform
+import re
+import socket
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+APP_NAME = "Phone Bridge"
+PROTOCOL_VERSION = 4
+# 手机端填地址时自动补上的固定前缀，ping 会原样回显，用于「是不是它」的校验
+PROTO_PREFIX = "phone-bridge"
+# UDP 自动发现用的广播端口（手机端广播一问，电脑端应答）
+DISCOVERY_PORT = 8766
+DISCOVERY_MAGIC = "PHONE-BRIDGE-DISCOVER-V1"
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff", ".avif"}
+META_HEADER = "X-Pb-Meta"
+
+# 落盘规则（可被 rules.json 覆盖）
+DEFAULT_RULES = [
+    {"name": "图片", "match": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff", ".avif"], "dir": "图片"},
+    {"name": "文档", "match": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv"], "dir": "文件/文档"},
+    {"name": "压缩包", "match": [".zip", ".rar", ".7z", ".tar", ".gz"], "dir": "文件/压缩包"},
+    {"name": "音视频", "match": [".mp3", ".wav", ".flac", ".aac", ".m4a", ".mp4", ".mov", ".mkv", ".avi", ".webm"], "dir": "文件/音视频"},
+    {"name": "其他文件", "match": ["*"], "dir": "文件/其他"},
+]
+_rules = list(DEFAULT_RULES)
+
+
+def load_rules(root: Path):
+    """优先读保存根目录旁的 rules.json；没有就用内置默认规则。"""
+    global _rules
+    candidates = [root / "rules.json", Path(__file__).resolve().parent / "rules.json"]
+    for cand in candidates:
+        if not cand.exists():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            rules = data.get("rules") if isinstance(data, dict) else data
+            if isinstance(rules, list) and rules:
+                cleaned = []
+                for r in rules:
+                    if not isinstance(r, dict):
+                        continue
+                    name = str(r.get("name", "")).strip()
+                    d = str(r.get("dir", "")).strip()
+                    match = r.get("match") or []
+                    if not isinstance(match, list):
+                        match = []
+                    match = [str(x).strip().lower() for x in match if str(x).strip()]
+                    if name and d:
+                        cleaned.append({"name": name, "match": match, "dir": d})
+                if cleaned:
+                    _rules = cleaned
+                    return True
+        except Exception as e:
+            print(f"[规则] 读取 {cand} 失败：{e}")
+    return False
+
+
+def rule_for(filename: str):
+    """按 rules.json 的规则挑一个目标子目录（返回相对保存根目录的目录名）。"""
+    ext = os.path.splitext(filename)[1].lower()
+    star_rule = None
+    for r in _rules:
+        match = r.get("match") or []
+        if "*" in match and star_rule is None:
+            star_rule = r
+        if ext and ext in match:
+            return r.get("dir") or "文件"
+    if star_rule is not None:
+        return star_rule.get("dir") or "文件"
+    return "文件"
+
+_state_lock = threading.Lock()
+_recent = []
+
+
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_lan_ips():
+    """返回本机所有可用于局域网访问的 IPv4 地址。
+    手机开热点时电脑的地址属于另一个网段，这里全列出来，手机端自动挑对的那个。"""
+    ips = []
+    # 1) 本机主机名解析到的所有 IPv4（Windows 上通常已包含全部网卡）
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = item[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    # 2) 再补一条：让系统选出口网卡，覆盖多网卡但解析不出全部的情况
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("192.168.0.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127.") and ip not in ips:
+            ips.append(ip)
+    except Exception:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+# ---------------- UDP 自动发现：电脑端应答 ----------------
+def _build_discovery_reply():
+    return json.dumps({
+        "magic": DISCOVERY_MAGIC,
+        "app": APP_NAME,
+        "protocol": PROTOCOL_VERSION,
+        "name": _discovery_state.get("name", ""),
+        "port": _discovery_state.get("port", 0),
+        "ips": _discovery_state.get("ips", []),
+        "os": platform.system(),
+    }, ensure_ascii=False).encode("utf-8")
+
+
+_discovery_state = {"name": "", "port": 0, "ips": []}
+
+
+def start_discovery_listener(stop_event):
+    """监听 UDP 发现请求，回给手机端本机当前可用的地址列表。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    except Exception:
+        pass
+    try:
+        sock.bind(("0.0.0.0", DISCOVERY_PORT))
+    except Exception as e:
+        print(f"[发现] 无法监听 UDP {DISCOVERY_PORT}（{e}），自动发现不可用，手输地址仍可用")
+        return None
+    sock.settimeout(0.5)
+
+    def loop():
+        while not stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            req = data.decode("utf-8", "ignore").strip()
+            if req == DISCOVERY_MAGIC:
+                try:
+                    sock.sendto(_build_discovery_reply(), addr)
+                except Exception:
+                    pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
+def sanitize_filename(name: str) -> str:
+    """清洗单个文件名，防止路径穿越和非法字符"""
+    name = (name or "").strip()
+    name = name.replace("\\", "/")
+    name = name.split("/")[-1]
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
+    name = name.strip(". ")
+    if not name:
+        name = "未命名"
+    if len(name) > 120:
+        stem, ext = os.path.splitext(name)
+        name = stem[: 120 - len(ext)] + ext
+    return name
+
+
+def sanitize_relpath(rel: str) -> str:
+    """清洗相对路径，允许 a/b/c 的多级目录，但禁止 .. 与绝对路径"""
+    rel = (rel or "").strip().replace("\\", "/")
+    parts = [p for p in rel.split("/") if p and p not in (".", "..")]
+    # 去掉驱动器盘符之类
+    cleaned = []
+    for p in parts:
+        p = re.sub(r'[<>:"|?*\x00-\x1f]', "_", p).strip(". ")
+        if p:
+            cleaned.append(p)
+    return "/".join(cleaned)
+
+
+def ensure_unique(directory: Path, filename: str) -> Path:
+    target = directory / filename
+    if not target.exists():
+        return target
+    stem, ext = os.path.splitext(filename)
+    i = 1
+    while True:
+        candidate = directory / f"{stem} ({i}){ext}"
+        if not candidate.exists():
+            return candidate
+        i += 1
+
+
+def is_under(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def list_drives():
+    """Windows 下枚举可用盘符，供手机端浏览选择目录"""
+    if platform.system() != "Windows":
+        return []
+    drives = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        p = f"{letter}:\\"
+        if os.path.exists(p):
+            drives.append(p)
+    return drives
+
+
+def rmtree_quiet(path: Path):
+    try:
+        if path.is_dir():
+            for child in path.iterdir():
+                rmtree_quiet(child)
+            path.rmdir()
+        else:
+            path.unlink()
+    except Exception:
+        pass
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    server_version = "PhoneBridge/2.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write(f"[{now_str()}] {self.address_string()} - {fmt % args}\n")
+        sys.stdout.flush()
+
+    # ---------- 基础工具 ----------
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-Pb-Meta, X-Pb-File-Name, X-Pb-File-Id",
+        )
+
+    def _send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, code, text, ctype="text/plain; charset=utf-8"):
+        body = text.encode("utf-8") if isinstance(text, str) else text
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self, length):
+        data = b""
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            data += chunk
+            remaining -= len(chunk)
+        return data
+
+    def _meta(self):
+        raw = self.headers.get(META_HEADER, "")
+        if not raw:
+            return {}
+        try:
+            return json.loads(unquote(raw))
+        except Exception:
+            return {}
+
+    def _json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        raw = self._read_body(length) if length else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    # ---------- 路由 ----------
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            self._send_text(200, self._html_page(), "text/html; charset=utf-8")
+            return
+
+        if path == "/api/ping":
+            self._handle_ping(qs)
+            return
+
+        if path == "/api/health":
+            self._send_json(200, {
+                "ok": True,
+                "app": APP_NAME,
+                "version": PROTOCOL_VERSION,
+                "name": self.server.friendly_name,
+                "time": now_str(),
+                "root": str(self.server.save_root),
+                "images": str(self.server.images_dir),
+                "files": str(self.server.files_dir),
+            })
+            return
+
+        if path == "/api/config":
+            self._send_json(200, {
+                "ok": True,
+                "root": str(self.server.save_root),
+                "images": str(self.server.images_dir),
+                "files": str(self.server.files_dir),
+                "defaultTarget": "",
+                "rules": _rules,
+                # 手机端本地落盘规则（类型 → 手机端去处），手机端只改归属，不改电脑路径
+                "phoneRules": {
+                    "images": "相册",
+                    "files": "文件",
+                },
+            })
+            return
+
+        if path == "/api/rules":
+            self._send_json(200, {"ok": True, "rules": _rules})
+            return
+
+        if path == "/api/recent":
+            with _state_lock:
+                items = list(_recent[-50:])
+            self._send_json(200, {"ok": True, "items": items})
+            return
+
+        if path == "/api/fs/list":
+            self._handle_fs_list(qs)
+            return
+
+        if path == "/api/download":
+            self._handle_download(qs)
+            return
+
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/upload":
+            self._handle_upload()
+            return
+        if path == "/api/upload/init":
+            self._handle_init()
+            return
+        if path == "/api/upload/chunk":
+            self._handle_chunk()
+            return
+        if path == "/api/upload/complete":
+            self._handle_complete()
+            return
+
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    # ---------- 连通性探测：目的主机在不在、是不是它 ----------
+    def _handle_ping(self, qs):
+        proto = (qs.get("proto") or [""])[0]
+        is_ours = proto == PROTO_PREFIX
+        name = self.server.friendly_name
+        ip = self.client_address[0]
+        ok = is_ours and name == self.server.friendly_name
+
+        # 手机端连的是哪个本机地址：用它的本地 socket 地址判断，才是手机真正走通的那个
+        local_ip = ""
+        try:
+            local_ip = str(self.connection.getsockname()[0])
+        except Exception:
+            pass
+        if not local_ip:
+            local_ip = str(self.server.address or "")
+
+        self._send_json(200, {
+            "ok": ok,
+            "isPhoneBridge": is_ours,
+            "app": APP_NAME,
+            "protocol": PROTOCOL_VERSION,
+            "name": name,
+            "hostname": socket.gethostname(),
+            "os": platform.system(),
+            "address": local_ip,
+            "allAddresses": list(getattr(self.server, "lan_ips", []) or []),
+            "clientIp": ip,
+            "serverTime": now_str(),
+            "greeting": f"我是 {name}（{local_ip}）",
+            "port": self.server.server_address[1] if self.server.server_address else 0,
+        })
+
+    # ---------- 自定义保存路径：列出电脑上的目录 ----------
+    def _handle_fs_list(self, qs):
+        raw = unquote((qs.get("path") or [""])[0]).strip()
+        root = self.server.save_root
+
+        # 没传路径：给盘符（Windows）或根目录
+        if not raw:
+            drives = list_drives()
+            items = []
+            if drives:
+                for d in drives:
+                    items.append({"name": d, "path": d, "isDir": True})
+            else:
+                items.append({"name": "/", "path": "/", "isDir": True})
+            self._send_json(200, {
+                "ok": True,
+                "path": "",
+                "root": str(root),
+                "items": items,
+            })
+            return
+
+        # 第一次打开：给当前保存根目录
+        if raw == "__root__":
+            raw = str(root)
+
+        # 拦截穿越，且只允许放在保存根目录内
+        p = Path(raw).expanduser()
+        try:
+            p.resolve()
+        except Exception:
+            pass
+
+        if not is_under(p, root) and p.resolve() != root.resolve():
+            self._send_json(403, {
+                "ok": False,
+                "error": f"只能选择保存根目录以内的文件夹",
+                "root": str(root),
+            })
+            return
+
+        if not p.exists() or not p.is_dir():
+            self._send_json(400, {"ok": False, "error": "目录不存在", "path": str(p)})
+            return
+
+        items = []
+        try:
+            for child in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                if child.is_dir():
+                    items.append({"name": child.name, "path": str(child), "isDir": True, "size": 0})
+                elif child.is_file():
+                    # include_files=1 时也列文件（手机端反向传输要选电脑上的文件）
+                    if (qs.get("include_files") or [""])[0] == "1":
+                        ext = os.path.splitext(child.name)[1].lower()
+                        items.append({
+                            "name": child.name,
+                            "path": str(child),
+                            "isDir": False,
+                            "size": child.stat().st_size,
+                            "isImage": ext in IMAGE_EXT,
+                        })
+        except PermissionError:
+            self._send_json(403, {"ok": False, "error": "没有权限读取该目录"})
+            return
+
+        parent = str(p.parent) if is_under(p.parent, root) else None
+        self._send_json(200, {
+            "ok": True,
+            "path": str(p),
+            "parent": parent if parent else "",
+            "root": str(root),
+            "items": items,
+        })
+
+    # ---------- 电脑 → 手机：下载文件 ----------
+    def _handle_download(self, qs):
+        raw = (qs.get("path") or [""])[0].strip()
+        if not raw:
+            self._send_json(400, {"ok": False, "error": "缺少 path 参数"})
+            return
+
+        root = self.server.save_root
+        p = Path(raw).expanduser()
+        try:
+            res = p.resolve()
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "路径无效"})
+            return
+
+        # 只允许下载保存根目录以内的文件
+        if not is_under(res, root):
+            self._send_json(403, {"ok": False, "error": "只能下载保存根目录以内的文件"})
+            return
+        if not res.exists() or not res.is_file():
+            self._send_json(404, {"ok": False, "error": "文件不存在"})
+            return
+
+        try:
+            size = res.stat().st_size
+        except Exception:
+            size = 0
+        name = res.name
+        ext = os.path.splitext(name)[1].lower()
+        is_image = ext in IMAGE_EXT
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
+        self.send_header("X-Pb-Name", quote(name))
+        self.send_header("X-Pb-Is-Image", "1" if is_image else "0")
+        self._cors()
+        self.end_headers()
+        try:
+            with open(res, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 256)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception:
+            pass
+        print(f"[{now_str()}] 已发送 → {res}  ({size} bytes)")
+
+    # ---------- 解析上传目标目录 ----------
+    def _resolve_target_dir(self, meta) -> tuple:
+        """按规则落盘，返回 (目录 Path, 相对根目录的显示名)。
+        - 默认走 rules.json 的「类型 → 子目录」映射（图片进 图片/、文档进 文件/文档/ …）；
+        - meta 带 target 时（高级用法），落到该相对目录；
+        - 规则结果永远被限制在保存根目录内。"""
+        root = self.server.save_root
+        raw = (meta.get("target", "") or "").strip().replace("\\", "/")
+        if raw == "__root__":
+            return root, "."
+        rel = sanitize_relpath(raw)
+        if not rel:
+            # 类型驱动：按文件名扩展名查规则
+            name = sanitize_filename(meta.get("name", ""))
+            rel = sanitize_relpath(rule_for(name)) or "文件"
+        dest = (root / rel).resolve()
+        if not is_under(dest, root):
+            return root, "."
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest, rel
+
+    # ---------- 一次性上传 ----------
+    def _handle_upload(self):
+        meta = self._meta()
+        filename = sanitize_filename(meta.get("name") or self.headers.get("X-Pb-File-Name") or "未命名")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._send_json(400, {"ok": False, "error": "empty body"})
+            return
+
+        data = self._read_body(length)
+        saved = self._store_file(filename, data, meta)
+        self._send_json(200, {"ok": True, "saved": saved})
+
+    # ---------- 分块上传：初始化 ----------
+    def _handle_init(self):
+        meta = self._meta()
+        filename = sanitize_filename(meta.get("name", "未命名"))
+        total = int(meta.get("total", 0))
+        payload = self._json_body()
+        if payload:
+            filename = sanitize_filename(payload.get("name", filename))
+            total = int(payload.get("total", total))
+            meta.update({k: payload[k] for k in ("target", "name") if k in payload})
+
+        upload_id = f"{int(time.time()*1000)}-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}"
+        tmp_dir = self.server.tmp_dir
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        part_path = tmp_dir / f"{upload_id}.part"
+
+        with _state_lock:
+            self.server.uploads[upload_id] = {
+                "name": filename,
+                "total": total,
+                "received": 0,
+                "path": part_path,
+                "meta": meta,
+            }
+
+        self._send_json(200, {"ok": True, "uploadId": upload_id, "name": filename})
+
+    # ---------- 分块上传：续传一块 ----------
+    def _handle_chunk(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._send_json(400, {"ok": False, "error": "empty chunk"})
+            return
+
+        qs = parse_qs(urlparse(self.path).query)
+        upload_id = (qs.get("uploadId") or [""])[0]
+        offset = int((qs.get("offset") or ["0"])[0])
+
+        data = self._read_body(length)
+
+        with _state_lock:
+            info = self.server.uploads.get(upload_id)
+        if not info:
+            self._send_json(404, {"ok": False, "error": "unknown uploadId"})
+            return
+
+        with open(info["path"], "r+b" if info["path"].exists() else "wb") as f:
+            f.seek(offset)
+            f.write(data)
+
+        with _state_lock:
+            info["received"] = max(info["received"], offset + len(data))
+            received = info["received"]
+
+        self._send_json(200, {"ok": True, "uploadId": upload_id, "received": received})
+
+    # ---------- 分块上传：完成 ----------
+    def _handle_complete(self):
+        payload = self._json_body()
+        upload_id = payload.get("uploadId", "")
+
+        with _state_lock:
+            info = self.server.uploads.pop(upload_id, None)
+        if not info:
+            self._send_json(404, {"ok": False, "error": "unknown uploadId"})
+            return
+
+        part = info["path"]
+        if not part.exists():
+            self._send_json(400, {"ok": False, "error": "part missing"})
+            return
+
+        data = part.read_bytes()
+        try:
+            part.unlink()
+        except Exception:
+            pass
+
+        saved = self._store_file(info["name"], data, info.get("meta", {}))
+        self._send_json(200, {"ok": True, "saved": saved})
+
+    # ---------- 落盘 ----------
+    def _store_file(self, filename, data, meta=None):
+        meta = meta or {}
+        filename = sanitize_filename(filename)
+        dest_dir, rel = self._resolve_target_dir(meta)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        target = ensure_unique(dest_dir, filename)
+        target.write_bytes(data)
+
+        record = {
+            "name": target.name,
+            "dir": rel,
+            "rel": rel,
+            "path": str(target),
+            "size": len(data),
+            "time": now_str(),
+        }
+        with _state_lock:
+            _recent.append(record)
+            if len(_recent) > 200:
+                del _recent[: len(_recent) - 200]
+
+        print(f"[{now_str()}] 已保存 -> {target}  ({len(data)} bytes)")
+        return record
+
+    # ---------- 兜底网页（电脑端查看，顺带作为手机浏览器可用版） ----------
+    def _html_page(self):
+        rows = []
+        with _state_lock:
+            for r in reversed(_recent[-30:]):
+                rows.append(
+                    f"<tr><td>{r['time']}</td><td>{r['dir']}</td>"
+                    f"<td>{r['name']}</td><td>{r['size']} B</td></tr>"
+                )
+        table = "\n".join(rows) or '<tr><td colspan="4" style="color:#888">还没有收到文件</td></tr>'
+        return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{APP_NAME}</title>
+<style>
+ body{{font-family:-apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;background:#f6f7f9;margin:0;padding:24px;color:#1f2328}}
+ .card{{max-width:760px;margin:0 auto;background:#fff;border-radius:14px;padding:22px 24px;box-shadow:0 2px 12px rgba(0,0,0,.06)}}
+ h1{{font-size:20px;margin:0 0 6px}} .sub{{color:#666;font-size:13px;margin-bottom:18px}}
+ table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #eee}}
+ th{{color:#888;font-weight:500}} code{{background:#f0f1f3;padding:2px 6px;border-radius:5px;font-size:12px}}
+ .hint{{margin-top:16px;font-size:13px;color:#666}}
+</style></head><body><div class="card">
+<h1>{APP_NAME} · 电脑端</h1>
+<div class="sub">手机 App 连接到本机即可传输，文件直接落盘。</div>
+<table><thead><tr><th>时间</th><th>目标目录</th><th>文件名</th><th>大小</th></tr></thead>
+<tbody>{table}</tbody></table>
+<div class="hint">保存根目录：<code>{self.server.save_root}</code><br>
+落盘规则：{'；'.join(r.get('name', '') + ' → ' + (r.get('dir') or '') for r in _rules)}</div>
+</div></body></html>"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Phone Bridge 电脑端服务")
+    parser.add_argument("--port", type=int, default=8765, help="监听端口，默认 8765")
+    parser.add_argument("--name", default=socket.gethostname(), help="电脑显示名")
+    parser.add_argument("--root", default=None, help="保存根目录，默认在当前目录的「手机传过来」")
+    parser.add_argument("--no-discovery", action="store_true", help="关闭 UDP 自动发现（默认开启）")
+    parser.add_argument("--rules", default=None, help="落盘规则文件（JSON），默认读保存根目录旁的 rules.json")
+    args = parser.parse_args()
+
+    root = Path(args.root).expanduser().resolve() if args.root else (Path(__file__).resolve().parent / "手机传过来")
+    root.mkdir(parents=True, exist_ok=True)
+    images_dir = root / "图片"
+    files_dir = root / "文件"
+    images_dir.mkdir(exist_ok=True)
+    files_dir.mkdir(exist_ok=True)
+    tmp_dir = root / ".incoming"
+    tmp_dir.mkdir(exist_ok=True)
+
+    # 落盘规则：优先 --rules，其次 root/rules.json，再次脚本目录 rules.json
+    rules_loaded = False
+    if args.rules:
+        rp = Path(args.rules).expanduser().resolve()
+        if rp.exists():
+            try:
+                data = json.loads(rp.read_text(encoding="utf-8"))
+                rules = data.get("rules") if isinstance(data, dict) else data
+                if isinstance(rules, list) and rules:
+                    global _rules
+                    _rules = rules
+                    rules_loaded = True
+            except Exception as e:
+                print(f"[规则] 读取 {rp} 失败：{e}")
+    if not rules_loaded:
+        rules_loaded = load_rules(root)
+
+    ips = get_lan_ips()
+
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), BridgeHandler)
+    server.friendly_name = args.name
+    server.save_root = root
+    server.images_dir = images_dir
+    server.files_dir = files_dir
+    server.tmp_dir = tmp_dir
+    server.uploads = {}
+    server.address = ips[0] if ips else ""
+    server.lan_ips = ips
+
+    # UDP 自动发现：手机开了热点、电脑连热点时，手机不知道电脑的新 IP，靠它自己找到
+    stop_event = threading.Event()
+    _discovery_state["name"] = args.name
+    _discovery_state["port"] = args.port
+    _discovery_state["ips"] = ips
+    discovery_ok = False
+    if not args.no_discovery:
+        discovery_ok = start_discovery_listener(stop_event) is not None
+
+    print("=" * 60)
+    print(f"  {APP_NAME} 电脑端已启动（协议 v{PROTOCOL_VERSION}）")
+    print(f"  保存根目录: {root}")
+    print("  落盘规则（改 rules.json 后重启即可生效）:")
+    for r in _rules:
+        m = ", ".join(r.get("match") or []) or "(空)"
+        print(f"    {r.get('name','')} [{m}] → {root / (r.get('dir') or '文件')}")
+    print("-" * 60)
+    print("  手机端地址（电脑有几张网卡就有几个，手机走哪个网就用哪个）:")
+    for ip in ips:
+        print(f"    http://{ip}:{args.port}")
+    print(f"  本机浏览器查看:        http://127.0.0.1:{args.port}")
+    print("-" * 60)
+    print("  保持本窗口开启；手机与电脑需在同一个 Wi-Fi 或热点下。")
+    print("  手机端可先「测试连通性」，再改目标文件夹，再上传。")
+    if discovery_ok:
+        print("  UDP 自动发现已开启：手机开热点、电脑连热点时，手机端可自动找到本机。")
+    else:
+        print("  UDP 自动发现未开启（端口被占或已关闭），按上面地址手动填也能用。")
+    print("  按 Ctrl+C 停止服务。")
+    print("=" * 60)
+    sys.stdout.flush()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n停止服务...")
+    finally:
+        stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

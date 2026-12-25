@@ -1,0 +1,10 @@
+{
+  "comment": "落盘规则：文件按类型自动进对应子目录。match 里的项是文件扩展名（小写，带点）；最后一条是兜底。改成你要的目录名即可，改完重启服务生效。",
+  "rules": [
+    {"name": "图片", "match": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff", ".avif"], "dir": "图片"},
+    {"name": "文档", "match": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv"], "dir": "文件/文档"},
+    {"name": "压缩包", "match": [".zip", ".rar", ".7z", ".tar", ".gz"], "dir": "文件/压缩包"},
+    {"name": "音视频", "match": [".mp3", ".wav", ".flac", ".aac", ".m4a", ".mp4", ".mov", ".mkv", ".avi", ".webm"], "dir": "文件/音视频"},
+    {"name": "其他文件", "match": ["*"], "dir": "文件/其他"}
+  ]
+}

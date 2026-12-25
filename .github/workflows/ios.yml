@@ -1,0 +1,119 @@
+name: Build iOS IPA (unsigned)
+
+# 在 GitHub 的 macOS 运行器上编出「未签名 ipa」，不需要 Mac。
+# 拿到 ipa 后，在 Windows 上用 Sideloadly + 免费 Apple ID 签名并装进 iPhone。
+
+on:
+  # 手动触发：Actions 页 → 这个 workflow → Run workflow
+  workflow_dispatch:
+  # 推送到 main 时自动构建
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "app/**"
+      - ".github/workflows/ios.yml"
+
+# 同一分支的新构建自动取消旧的，不浪费分钟
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    # 关键：必须是 macOS 运行器（只有它能跑 Xcode）
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare iOS project (create shell + merge our code & permissions)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter create --org com.example --project-name phone_bridge ios_gen
+          cp pubspec.yaml ios_gen/pubspec.yaml
+          cp lib/main.dart lib/api.dart ios_gen/lib/
+          # 合并 iOS 权限键（不整份覆盖 Flutter 生成的 Info.plist）
+          PB=/usr/libexec/PlistBuddy
+          P=ios_gen/ios/Runner/Info.plist
+          plist_set() {
+            # $1=key $2=type $3=value
+            $PB -c "Delete :$1" "$P" 2>/dev/null || true
+            $PB -c "Add :$1 $2 $3" "$P"
+          }
+          plist_set NSLocalNetworkUsageDescription string "需要访问局域网，才能把图片和文件传到你的电脑。"
+          plist_set NSPhotoLibraryUsageDescription string "需要读取相册，才能选出要传到电脑的图片。"
+          plist_set NSPhotoLibraryAddUsageDescription string "需要把从电脑下载的图片保存到相册。"
+          plist_set UIFileSharingEnabled bool true
+          plist_set LSSupportsOpeningDocumentsInPlace bool true
+          $PB -c "Delete :NSAppTransportSecurity" "$P" 2>/dev/null || true
+          $PB -c "Add :NSAppTransportSecurity dict" "$P"
+          $PB -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$P"
+          $PB -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$P"
+          $PB -c "Delete :NSBonjourServices" "$P" 2>/dev/null || true
+          $PB -c "Add :NSBonjourServices array" "$P"
+          $PB -c "Add :NSBonjourServices:0 string _http._tcp" "$P"
+          echo "Info.plist 已合并权限键"
+
+          # 插件要求 iOS 14+（file_picker_darwin 等），把 Podfile 与工程部署目标统一到 14.0
+          sed -i '' "s/# platform :ios, '13.0'/platform :ios, '14.0'/" ios/Podfile 2>/dev/null || true
+          grep -n "platform :ios" ios/Podfile || true
+          xcodebuild -project ios/Runner.xcodeproj -target Runner \
+            -showBuildSettings 2>/dev/null | grep -m1 IPHONEOS_DEPLOYMENT_TARGET || true
+
+      - name: Install dependencies
+        working-directory: app/ios_gen
+        run: |
+          set -euo pipefail
+          flutter pub get
+
+      - name: Ensure CocoaPods installed
+        run: |
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods || (gem install cocoapods || true)
+          fi
+          pod --version || true
+
+      - name: Build iOS (no codesign)
+        working-directory: app/ios_gen
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        working-directory: app/ios_gen
+        run: |
+          set -euo pipefail
+          APP="./build/ios/iphoneos/Runner.app"
+          if [ ! -d "$APP" ]; then
+            echo "找不到 $APP，构建产物目录："
+            find build/ios -maxdepth 3 -type d | head -30
+            exit 1
+          fi
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/Runner.app
+          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload)
+          ls -lh build/ios/app-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-bridge-ios-unsigned
+          # 仓库根目录下解析（upload-artifact 的 path 相对仓库根，不是 working-directory）
+          path: app/ios_gen/build/ios/app-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error

@@ -1,0 +1,22 @@
+# 手机传过来的文件：不提交仓库（免得把你收到的文件推到 GitHub）
+手机传过来/
+
+# 临时文件
+*.part
+.incoming/
+
+# 构建产物
+app/ios_gen/
+app/build/
+**/build/
+**/.dart_tool/
+**/Pods/
+**/*.xcworkspace
+**/*.xcuserstate
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Phone Bridge</string>
+  <key>CFBundleIdentifier</key>
+  <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleName</key>
+  <string>phone_bridge</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$(FLUTTER_BUILD_NAME)</string>
+  <key>CFBundleVersion</key>
+  <string>$(FLUTTER_BUILD_NUMBER)</string>
+
+  <!-- 允许访问局域网电脑（iOS 14+ 会弹窗询问） -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>需要访问局域网，才能把图片和文件传到你的电脑。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_http._tcp</string>
+  </array>
+
+  <!-- 允许 http 明文访问局域网 IP -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+
+  <!-- 选图片 / 选文件用 -->
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>需要读取相册，才能选出要传到电脑的图片。</string>
+  <key>NSPhotoLibraryAddUsageDescription</key>
+  <string>需要把从电脑下载的图片保存到相册。</string>
+  <!-- 让 App 文档目录在「文件」App 里可见，便于找到下载的文档 -->
+  <key>UIFileSharingEnabled</key>
+  <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
+  <key>UISupportsDocumentBrowser</key>
+  <true/>
+</dict>
+</plist>
