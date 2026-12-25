@@ -682,21 +682,49 @@ class BridgeHandler(BaseHTTPRequestHandler):
             total = int(payload.get("total", total))
             meta.update({k: payload[k] for k in ("target", "name") if k in payload})
 
-        upload_id = f"{int(time.time()*1000)}-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}"
+        # 断点续传：优先用客户端带来的 uploadId（上次没传完的那个）
+        resume_id = (meta.get("uploadId") or payload.get("uploadId") or "").strip()
         tmp_dir = self.server.tmp_dir
         tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        upload_id = resume_id or f"{int(time.time()*1000)}-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:6]}"
         part_path = tmp_dir / f"{upload_id}.part"
 
         with _state_lock:
-            self.server.uploads[upload_id] = {
-                "name": filename,
-                "total": total,
-                "received": 0,
-                "path": part_path,
-                "meta": meta,
-            }
+            known = self.server.uploads.get(upload_id)
+            if known is not None and known.get("name") == filename and known.get("total") == total:
+                # 同一个文件、同一个总量 → 续传：沿用已有记录
+                part_path = known["path"]
+                received = int(known.get("received", 0))
+                if part_path.exists():
+                    try:
+                        received = max(received, part_path.stat().st_size)
+                    except Exception:
+                        pass
+                self.server.uploads[upload_id]["received"] = received
+            else:
+                # 新上传（或同名但分量不同 → 视为新的一轮，覆盖旧 part）
+                received = 0
+                try:
+                    if part_path.exists():
+                        part_path.unlink()
+                except Exception:
+                    pass
+                self.server.uploads[upload_id] = {
+                    "name": filename,
+                    "total": total,
+                    "received": 0,
+                    "path": part_path,
+                    "meta": meta,
+                }
 
-        self._send_json(200, {"ok": True, "uploadId": upload_id, "name": filename})
+        self._send_json(200, {
+            "ok": True,
+            "uploadId": upload_id,
+            "name": filename,
+            "received": received,
+            "resume": received > 0,
+        })
 
     # ---------- 分块上传：续传一块 ----------
     def _handle_chunk(self):

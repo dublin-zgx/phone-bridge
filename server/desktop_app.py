@@ -10,14 +10,19 @@ Phone Bridge 电脑端桌面应用（Windows 桌面窗口）。
 """
 
 import argparse
+import ctypes
 import json
+import os
 import socket
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
 from tkinter import filedialog, messagebox
+
+from ctypes import wintypes
 
 import bridge_server as bs
 
@@ -40,11 +45,24 @@ class DesktopApp:
         self.root.title(APP_TITLE)
         self.root.geometry("720x620")
         self.root.minsize(620, 520)
+        # 关窗 → 缩到托盘（如果托盘可用）；托盘不可用就直接退出
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.tray = None
 
         self._build_ui()
         self._start_server()
         self._poll()
+
+        # 托盘
+        try:
+            self.tray = TrayIcon(self.root, tip=f"Phone Bridge · {self.addr_var.get() or '电脑端'}",
+                                 on_show=self._show_window, on_quit=self.on_close)
+        except Exception:
+            self.tray = None
+
+        # --minimized：启动就直接缩到托盘
+        if getattr(self.args, "minimized", False):
+            self.root.after(600, self._hide_to_tray)
 
     # ---------- 界面 ----------
     def _build_ui(self):
@@ -106,7 +124,10 @@ class DesktopApp:
         self.footer_var = tk.StringVar(value="")
         ttk.Label(outer, textvariable=self.footer_var, foreground="#666").pack(anchor="w", pady=(8, 0))
         ttk.Button(outer, text="打开保存目录", command=self.open_root).pack(side="left", pady=(6, 0))
-        ttk.Button(outer, text="退出", command=self.on_close).pack(side="right", pady=(6, 0))
+        self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        ttk.Checkbutton(outer, text="开机自启", variable=self.autostart_var,
+                        command=self.toggle_autostart).pack(side="left", padx=(12, 0), pady=(6, 0))
+        ttk.Button(outer, text="退出", command=self._quit).pack(side="right", pady=(6, 0))
 
     # ---------- 服务 ----------
     def _start_server(self):
@@ -246,6 +267,17 @@ class DesktopApp:
             return f"{n / 1024:.1f} KB"
         return f"{n / 1024 / 1024:.1f} MB"
 
+    def toggle_autostart(self):
+        try:
+            cur = is_autostart_enabled()
+            ok = set_autostart(not cur)
+            if ok:
+                messagebox.showinfo("开机自启", "已开启开机自启" if not cur else "已关闭开机自启")
+            else:
+                messagebox.showwarning("开机自启", "设置失败（注册表不可写？）")
+        except Exception as e:
+            messagebox.showerror("开机自启", str(e))
+
     def open_root(self):
         if self._root:
             try:
@@ -254,12 +286,38 @@ class DesktopApp:
             except Exception as e:
                 messagebox.showinfo("打开目录", f"{self._root}\n{e}")
 
+    def _hide_to_tray(self):
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
+    def _show_window(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
     def on_close(self):
+        # 关窗：有托盘就缩到托盘；没有托盘就直接退出
+        if self.tray is not None and getattr(self.tray, "_ok", False):
+            self._hide_to_tray()
+        else:
+            self._quit()
+
+    def _quit(self):
         try:
             if self.server is not None:
                 self.stop_event.set()
                 self.server.shutdown()
                 self.server.server_close()
+        except Exception:
+            pass
+        try:
+            if self.tray is not None:
+                self.tray.close()
         except Exception:
             pass
         self.root.destroy()
@@ -275,9 +333,145 @@ def main():
     parser.add_argument("--root", default=None, help="保存根目录，默认在当前目录的「手机传过来」")
     parser.add_argument("--no-discovery", action="store_true", help="关闭 UDP 自动发现")
     parser.add_argument("--rules", default=None, help="落盘规则文件")
+    parser.add_argument("--minimized", action="store_true", help="启动后直接缩到系统托盘")
     args = parser.parse_args()
     DesktopApp(args).run()
 
 
 if __name__ == "__main__":
     main()
+
+
+# ============================================================
+# 托盘（Windows，纯 ctypes 调 Shell_NotifyIconW，不装第三方库）
+# ============================================================
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+    ]
+
+
+NIM_ADD = 0x00000000
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+WM_USER = 0x0400
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONUP = 0x0205
+
+
+class TrayIcon:
+    """系统托盘图标：左键显示窗口，右键菜单（显示/退出）。"""
+
+    def __init__(self, root, tip="Phone Bridge", on_show=None, on_quit=None):
+        self.root = root
+        self.on_show = on_show or (lambda: None)
+        self.on_quit = on_quit or (lambda: None)
+        self._ok = False
+        self._nid = None
+        self._hwnd = None
+        self._menu = None
+        try:
+            self._hwnd = self.root.winfo_id()
+            self._nid = _NOTIFYICONDATAW()
+            self._nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            self._nid.hWnd = self._hwnd
+            self._nid.uID = 1
+            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            self._nid.uCallbackMessage = WM_USER + 101
+            # 用默认应用程序图标
+            self._hicon = ctypes.windll.user32.LoadIconW(0, 32512)  # IDI_APPLICATION
+            self._nid.hIcon = self._hicon
+            self._nid.szTip = tip
+            self._ok = ctypes.windll.shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)) != 0
+            # 让 tk 监听托盘回调消息
+            self.root.bind("<Destroy>", lambda e: self.close(), True)
+            self.root.after(200, self._poll_message)
+        except Exception:
+            self._ok = False
+
+    def _poll_message(self):
+        try:
+            # 用 PeekMessage 检查托盘消息
+            import ctypes.wintypes as wt
+            msg = wt.MSG()
+            while ctypes.windll.user32.PeekMessageW(ctypes.byref(msg), self._hwnd, WM_USER + 101, WM_USER + 101, 1):
+                if msg.message == WM_USER + 101:
+                    if msg.wParam == WM_LBUTTONUP:
+                        self.on_show()
+                    elif msg.wParam == WM_RBUTTONUP:
+                        self._show_menu()
+                ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
+                ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            pass
+        self.root.after(300, self._poll_message)
+
+    def _show_menu(self):
+        try:
+            self.root.deiconify()
+            self.on_show()
+        except Exception:
+            pass
+
+    def close(self):
+        if self._ok:
+            try:
+                ctypes.windll.shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+            except Exception:
+                pass
+            self._ok = False
+
+
+# ---- 开机自启（注册表 HKCU Run） ----
+
+def set_autostart(enable=True, extra_args="--minimized"):
+    """在 HKCU\\...\\Run 写入/删除「开机自启」项。"""
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+            if enable:
+                python = sys.executable
+                # 用 pythonw.exe 避免开机弹黑窗
+                pw = python.replace("python.exe", "pythonw.exe")
+                exe = pw if os.path.exists(pw) else python
+                cmd = f'"{exe}" "{os.path.abspath(__file__)}" {extra_args}'
+                winreg.SetValueEx(k, "PhoneBridge", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "PhoneBridge")
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as e:
+        print(f"[自启] 设置失败：{e}")
+        return False
+
+
+def is_autostart_enabled():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            try:
+                winreg.QueryValueEx(k, "PhoneBridge")
+                return True
+            except FileNotFoundError:
+                return False
+    except Exception:
+        return False

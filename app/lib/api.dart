@@ -123,6 +123,21 @@ bool _toBool(dynamic v) {
   return false;
 }
 
+/// 带重试的异步执行：网络抖动/超时自动重试（指数退避）。
+/// [retries] 最多重试几次；[baseDelay] 首次等待毫秒，逐次翻倍。
+Future<T> _withRetry<T>(Future<T> Function() fn, {int retries = 3, int baseDelay = 400}) async {
+  var attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (e) {
+      attempt++;
+      if (attempt > retries) rethrow;
+      await Future.delayed(Duration(milliseconds: baseDelay * attempt));
+    }
+  }
+}
+
 /// 目录列表项
 class FsItem {
   final String name;
@@ -333,30 +348,38 @@ class BridgeApi {
   /// 上传一个本地文件，返回落盘记录。
   /// [target] 是相对保存根目录的路径（如 "手机传过来/图片"）；
   /// 未给时可传 null 或 ""，服务端按默认图片/文件分类落盘。
+  /// [resumeOf] 上次传了一半的 uploadId（断点续传）；不传则新开一次上传。
+  ///
+  /// 失败自动重试（指数退避），重试时**从上次的 uploadId + offset 续传**，不重发已传块。
   Future<UploadResult> uploadFile(
     String filePath, {
     String? displayName,
     String? target,
     void Function(double)? onProgress,
+    String? resumeOf,
+    void Function(String uploadId, int offset)? onProgress2,
   }) async {
     final file = File(filePath);
     final total = await file.length();
     final name = displayName ?? _basename(filePath);
     final meta = jsonEncode({'name': name, 'total': total, 'target': target ?? ''});
+    onProgress2?.call(resumeOf ?? '', 0);
 
-    // 小文件：一次性上传
+    // 小文件：一次性上传（带重试）
     if (total <= chunkSize) {
       final bytes = await file.readAsBytes();
-      final r = await _http
-          .post(
-            _u('/api/upload'),
-            headers: {
-              'X-Pb-Meta': Uri.encodeComponent(meta),
-              'Content-Type': 'application/octet-stream',
-            },
-            body: bytes,
-          )
-          .timeout(const Duration(seconds: 120));
+      final r = await _withRetry(() async {
+        return await _http
+            .post(
+              _u('/api/upload'),
+              headers: {
+                'X-Pb-Meta': Uri.encodeComponent(meta),
+                'Content-Type': 'application/octet-stream',
+              },
+              body: bytes,
+            )
+            .timeout(const Duration(seconds: 120));
+      });
       final j = _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
       if (j['ok'] != true) throw Exception(j['error'] ?? '上传失败');
       onProgress?.call(1.0);
@@ -364,50 +387,67 @@ class BridgeApi {
           (j['saved'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});
     }
 
-    // 大文件：分块
-    final initResp = await _http
-        .post(
-          _u('/api/upload/init'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'name': name, 'total': total, 'target': target ?? ''}),
-        )
-        .timeout(const Duration(seconds: 15));
-    final initJson = _decodeJson(initResp.bodyBytes) ?? <String, dynamic>{};
-    if (initJson['ok'] != true) throw Exception(initJson['error'] ?? '初始化失败');
-    final uploadId = (initJson['uploadId'] ?? '').toString();
-    if (uploadId.isEmpty) throw Exception('服务端没有返回 uploadId');
-
+    // 大文件：分块（支持断点续传 + 每块重试）
+    String uploadId = (resumeOf ?? '').trim();
     int offset = 0;
+
+    // 首次（或续传）init：带上旧 uploadId，服务端会告诉我们已收到多少
+    final initBody = <String, dynamic>{'name': name, 'total': total, 'target': target ?? ''};
+    if (uploadId.isNotEmpty) initBody['uploadId'] = uploadId;
+
+    final initJson = await _withRetry(() async {
+      final initResp = await _http
+          .post(
+            _u('/api/upload/init'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(initBody),
+          )
+          .timeout(const Duration(seconds: 15));
+      return _decodeJson(initResp.bodyBytes) ?? <String, dynamic>{};
+    });
+    if (initJson['ok'] != true) throw Exception(initJson['error'] ?? '初始化失败');
+    uploadId = (initJson['uploadId'] ?? '').toString();
+    if (uploadId.isEmpty) throw Exception('服务端没有返回 uploadId');
+    offset = (initJson['received'] is int) ? initJson['received'] as int : 0;
+    if (offset > 0) onProgress?.call(offset / total);
+
     final raf = await file.open(mode: FileMode.read);
     try {
       while (offset < total) {
         await raf.setPosition(offset);
         final chunk = await raf.read(chunkSize);
         if (chunk.isEmpty) break;
-        final r = await _http
-            .post(
-              _u('/api/upload/chunk', {'uploadId': uploadId, 'offset': '$offset'}),
-              headers: {'Content-Type': 'application/octet-stream'},
-              body: chunk,
-            )
-            .timeout(const Duration(seconds: 120));
-        final j = _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
+
+        // 每一块都带重试：网络抖动/超时只重发这一块
+        final j = await _withRetry(() async {
+          final r = await _http
+              .post(
+                _u('/api/upload/chunk', {'uploadId': uploadId, 'offset': '$offset'}),
+                headers: {'Content-Type': 'application/octet-stream'},
+                body: chunk,
+              )
+              .timeout(const Duration(seconds: 120));
+          return _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
+        });
         if (j['ok'] != true) throw Exception(j['error'] ?? '分块上传失败');
         offset += chunk.length;
         onProgress?.call(offset / total);
+        onProgress2?.call(uploadId, offset);
       }
     } finally {
       await raf.close();
     }
 
-    final compResp = await _http
-        .post(
-          _u('/api/upload/complete'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'uploadId': uploadId}),
-        )
-        .timeout(const Duration(seconds: 60));
-    final compJson = _decodeJson(compResp.bodyBytes) ?? <String, dynamic>{};
+    final compJson = await _withRetry(() async {
+      final compResp = await _http
+          .post(
+            _u('/api/upload/complete'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'uploadId': uploadId}),
+          )
+          .timeout(const Duration(seconds: 60));
+      return _decodeJson(compResp.bodyBytes) ?? <String, dynamic>{};
+    });
     if (compJson['ok'] != true) throw Exception(compJson['error'] ?? '合并失败');
     return UploadResult.fromJson(
         (compJson['saved'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});

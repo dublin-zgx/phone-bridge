@@ -61,7 +61,11 @@ class UploadRecord {
   final bool ok;
   final String? error;
 
-  UploadRecord(this.name, this.dir, this.size, this.at, {this.ok = true, this.error});
+  /// 对应的本地文件路径（上传失败时用来重试）
+  final String? path;
+
+  UploadRecord(this.name, this.dir, this.size, this.at,
+      {this.ok = true, this.error, this.path});
 }
 
 /// 连通性测试的状态
@@ -471,14 +475,20 @@ class _HomePageState extends State<HomePage> {
           p,
           displayName: display,
           target: _targetRel,
+          resumeOf: _resumeIds[p],
           onProgress: (v) => setState(() => _progress = v),
+          onProgress2: (uid, _) {
+            // 记住这块传到了哪个 uploadId；失败时下次点同一文件可以续传
+            if (uid.isNotEmpty) _resumeIds[p] = uid;
+          },
         );
+        _resumeIds.remove(p); // 传完清掉
         setState(() {
           _history.insert(0, UploadRecord(res.name, res.dir, res.size, DateTime.now()));
         });
       } catch (e) {
         setState(() {
-          _history.insert(0, UploadRecord(baseName, '-', 0, DateTime.now(), ok: false, error: '$e'));
+          _history.insert(0, UploadRecord(baseName, '-', 0, DateTime.now(), ok: false, error: '$e', path: p));
         });
       }
     }
@@ -487,6 +497,14 @@ class _HomePageState extends State<HomePage> {
       _uploading = false;
       _progressName = '';
     });
+  }
+
+  /// 重试一条失败的上传记录（会从断点续传）
+  Future<void> _retryRecord(UploadRecord r) async {
+    final p = r.path;
+    if (p == null) return;
+    setState(() => _history.remove(r));
+    await _runUpload([p], names: [r.name]);
   }
 
   Future<void> _pickImages() async {
@@ -915,7 +933,14 @@ class _HomePageState extends State<HomePage> {
                 await Clipboard.setData(ClipboardData(text: r.name));
                 _toast('已复制文件名');
               }
-            : null,
+            : (r.path == null ? null : () => _retryRecord(r)),
+        trailing: r.ok
+            ? null
+            : IconButton(
+                tooltip: '重试',
+                icon: const Icon(Icons.refresh, size: 20),
+                onPressed: r.path == null ? null : () => _retryRecord(r),
+              ),
       ),
     );
   }

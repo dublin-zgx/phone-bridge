@@ -198,6 +198,31 @@ def main():
         ck.ok(saved.get("size") == len(big), "分块大小一致")
         ck.ok(hashlib.sha256(got).hexdigest() == hashlib.sha256(big).hexdigest(), "分块 SHA 一致")
 
+        print("\n== 4b) 断点续传 ==")
+        # 第 1 轮：init 后只传第一块就停
+        resumable = os.urandom(900 * 1024)   # 900KB，需要 2 块
+        code, body = c.post("/api/upload/init",
+                            data=json.dumps({"name": "续传.bin", "total": len(resumable)}).encode(),
+                            headers={"Content-Type": "application/json"})
+        r1 = json.loads(body)
+        ruid = r1["uploadId"]
+        code, body = c.post(f"/api/upload/chunk?uploadId={ruid}&offset=0", resumable[:512 * 1024])
+        # 第 2 轮：用同一个 uploadId 重新 init → 应返回 received = 已传字节数（可续传）
+        code, body = c.post("/api/upload/init",
+                            data=json.dumps({"name": "续传.bin", "total": len(resumable), "uploadId": ruid}).encode(),
+                            headers={"Content-Type": "application/json"})
+        r2 = json.loads(body)
+        ck.ok(r2.get("resume") is True, "续传：resume=true", r2.get("resume"))
+        ck.ok(r2.get("received") == 512 * 1024, "续传：received 等于已传字节数", r2.get("received"))
+        # 只传剩余部分
+        code, body = c.post(f"/api/upload/chunk?uploadId={ruid}&offset={512 * 1024}", resumable[512 * 1024:])
+        code, body = c.post("/api/upload/complete", data=json.dumps({"uploadId": ruid}).encode(),
+                            headers={"Content-Type": "application/json"})
+        saved = json.loads(body).get("saved", {})
+        got = open(saved.get("path", ""), "rb").read() if os.path.exists(saved.get("path", "")) else b""
+        ck.ok(saved.get("size") == len(resumable), "续传：最终大小一致")
+        ck.ok(hashlib.sha256(got).hexdigest() == hashlib.sha256(resumable).hexdigest(), "续传：SHA 一致")
+
         print("\n== 5) 同名去重 ==")
         c.post("/api/upload", b"1", meta_header("重名.jpg"))
         code, body = c.post("/api/upload", b"2", meta_header("重名.jpg"))
