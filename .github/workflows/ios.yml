@@ -94,20 +94,26 @@ jobs:
           set -euo pipefail
           flutter build ios --release --no-codesign
 
-      - name: Package unsigned IPA
+      - name: Locate Runner.app and package unsigned IPA
         working-directory: app/ios_gen
         run: |
           set -euo pipefail
-          # 不同的 Flutter/Xcode 版本产物目录不一样（build/ios/iphoneos/Runner.app 或
-          # build/ios/Release-iphoneos/Runner.app），直接找真正的 Runner.app，避免写死路径。
-          # 注意：不要用 `find | head` —— head 关闭管道会让 find 收到 SIGPIPE(141)，
-          # 在 set -o pipefail 下会直接失败。改用 -print -quit（找到即停）。
-          APP=$(find build/ios -type d -name "Runner.app" -print -quit 2>/dev/null)
+          # 找真正的 Runner.app（不同 Flutter/Xcode 版本目录不同：iphoneos / Release-iphoneos / archive/...）
+          # 注意不要用 `find | head`（SIGPIPE 141 + pipefail 会判失败），用 -print -quit 或 sed。
+          APP=""
+          for d in build/ios/iphoneos build/ios/Release-iphoneos build/ios/archive; do
+            if [ -d "$d" ]; then
+              f=$(find "$d" -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null || true)
+              if [ -n "$f" ]; then APP="$f"; break; fi
+            fi
+          done
           if [ -z "$APP" ]; then
-            echo "找不到 Runner.app，build/ios 目录树："
-            find build/ios -maxdepth 4 -type d 2>/dev/null | sed -n '1,40p' || true
-            echo "build 顶层："
-            ls -la build 2>/dev/null | sed -n '1,20p' || true
+            APP=$(find build -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null || true)
+          fi
+          if [ -z "$APP" ]; then
+            echo "!!! 仍找不到 Runner.app。下面是 build 目录树："
+            find build -maxdepth 5 -type d 2>/dev/null | sed -n '1,60p' || true
+            echo "!!! 顶层："; ls -la 2>/dev/null | sed -n '1,30p' || true
             exit 1
           fi
           echo "找到 APP=$APP"
@@ -116,12 +122,25 @@ jobs:
           cp -R "$APP" build/ipa/Payload/Runner.app
           (cd build/ipa && zip -qry ../app-unsigned.ipa Payload)
           ls -lh build/ios/app-unsigned.ipa
+          echo "IPA 大小: $(du -h build/ios/app-unsigned.ipa | cut -f1)"
 
       - name: Upload IPA artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: phone-bridge-ios-unsigned
           # 仓库根目录下解析（upload-artifact 的 path 相对仓库根，不是 working-directory）
-          path: app/ios_gen/build/ios/app-unsigned.ipa
+          path: |
+            app/ios_gen/build/ios/app-unsigned.ipa
+            app/ios_gen/build/ios/**/Runner.app/Info.plist
           retention-days: 30
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Dump build tree for debugging
+        if: always()
+        working-directory: app/ios_gen
+        run: |
+          echo "=== build tree ==="
+          find build -maxdepth 4 -type d 2>/dev/null | sed -n '1,80p' || true
+          echo "=== any Runner.app ==="
+          find . -maxdepth 7 -type d -name "Runner.app" 2>/dev/null | sed -n '1,20p' || true
