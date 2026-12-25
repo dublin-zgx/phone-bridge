@@ -237,10 +237,18 @@ def main():
         ck.ok(os.path.normpath(os.path.dirname(p1)) == os.path.join(root, "我的图"), "自定义：jpg→我的图", p1)
         ck.ok(os.path.normpath(os.path.dirname(p2)) == os.path.join(root, "收件箱"), "自定义：pdf→收件箱", p2)
 
-        print("\n== 9) 首页 ==")
+        print("\n== 9) 首页（含网页上传表单） ==")
         code, body, hdrs = c.get("/")
         ck.ok(code == 200 and b"Phone Bridge" in body, "首页可打开")
         ck.ok("落盘规则".encode("utf-8") in body, "首页展示落盘规则")
+        ck.ok(b'id="file"' in body and b'id="send"' in body, "首页有上传表单控件")
+        ck.ok(b"/api/upload" in body, "首页表单指向 /api/upload")
+
+        # 浏览器同款上传（X-Pb-Meta + application/octet-stream），确认网页上传真的能落盘
+        code, body2 = c.post("/api/upload", b"web-upload", meta_header("网页上传.jpg"))
+        saved = json.loads(body2).get("saved", {})
+        ck.ok(saved.get("name") == "网页上传.jpg" and os.path.exists(saved.get("path", "")),
+              "网页上传的字节按规则落盘", saved.get("path"))
 
     finally:
         try:

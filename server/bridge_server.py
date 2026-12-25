@@ -716,7 +716,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         print(f"[{now_str()}] 已保存 -> {target}  ({len(data)} bytes)")
         return record
 
-    # ---------- 兜底网页（电脑端查看，顺带作为手机浏览器可用版） ----------
+    # ---------- 兜底网页（电脑端查看 + 手机浏览器可直接上传） ----------
     def _html_page(self):
         rows = []
         with _state_lock:
@@ -726,6 +726,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     f"<td>{r['name']}</td><td>{r['size']} B</td></tr>"
                 )
         table = "\n".join(rows) or '<tr><td colspan="4" style="color:#888">还没有收到文件</td></tr>'
+        rules_txt = "；".join(r.get('name', '') + ' → ' + (r.get('dir') or '') for r in _rules)
         return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -737,14 +738,55 @@ class BridgeHandler(BaseHTTPRequestHandler):
  table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #eee}}
  th{{color:#888;font-weight:500}} code{{background:#f0f1f3;padding:2px 6px;border-radius:5px;font-size:12px}}
  .hint{{margin-top:16px;font-size:13px;color:#666}}
+ .up{{margin:0 0 18px;padding:14px;background:#f0f7ff;border:1px solid #d6e6ff;border-radius:12px}}
+ .up label{{display:block;font-size:13px;color:#444;margin-bottom:6px}}
+ .up #file{{width:100%;font-size:14px}}
+ .up button{{margin-top:10px;padding:10px 18px;font-size:15px;border:0;border-radius:10px;background:#2f6feb;color:#fff;font-weight:600}}
+ .up #st{{margin-left:10px;font-size:13px;color:#2f6feb}}
+ .up .tip{{font-size:12px;color:#777;margin-top:8px}}
 </style></head><body><div class="card">
 <h1>{APP_NAME} · 电脑端</h1>
-<div class="sub">手机 App 连接到本机即可传输，文件直接落盘。</div>
+<div class="sub">手机 App 或手机浏览器都能传；文件按规则直接落盘。</div>
+
+<div class="up">
+  <label for="file">📤 从这台设备上传文件（不用装 App）</label>
+  <input id="file" type="file" multiple>
+  <button id="send">上传</button><span id="st"></span>
+  <div class="tip">选多个文件一起传。图片进「图片」，其他按规则进对应目录；同名自动加序号。</div>
+</div>
+
 <table><thead><tr><th>时间</th><th>目标目录</th><th>文件名</th><th>大小</th></tr></thead>
-<tbody>{table}</tbody></table>
+<tbody id="recent">{table}</tbody></table>
 <div class="hint">保存根目录：<code>{self.server.save_root}</code><br>
-落盘规则：{'；'.join(r.get('name', '') + ' → ' + (r.get('dir') or '') for r in _rules)}</div>
-</div></body></html>"""
+落盘规则：{rules_txt}<br>
+刷新页面看最新到达的文件。</div>
+</div>
+<script>
+const st = document.getElementById('st');
+document.getElementById('send').onclick = async () => {{
+  const files = document.getElementById('file').files;
+  if (!files.length) {{ st.textContent = '先选文件'; return; }}
+  let ok = 0, fail = 0;
+  for (const f of files) {{
+    st.textContent = '正在传 ' + f.name + ' …';
+    try {{
+      const r = await fetch('/api/upload', {{
+        method: 'POST',
+        headers: {{
+          'Content-Type': 'application/octet-stream',
+          'X-Pb-Meta': encodeURIComponent(JSON.stringify({{ name: f.name, total: f.size }}))
+        }},
+        body: f
+      }});
+      const j = await r.json();
+      if (j.ok) ok++; else fail++;
+    }} catch (e) {{ fail++; }}
+  }}
+  st.textContent = '完成：成功 ' + ok + (fail ? '，失败 ' + fail : '');
+  document.getElementById('file').value = '';
+}};
+</script>
+</body></html>"""
 
 
 def main():
