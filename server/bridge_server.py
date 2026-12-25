@@ -31,7 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 APP_NAME = "Phone Bridge"
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 # 手机端填地址时自动补上的固定前缀，ping 会原样回显，用于「是不是它」的校验
 PROTO_PREFIX = "phone-bridge"
 # UDP 自动发现用的广播端口（手机端广播一问，电脑端应答）
@@ -472,6 +472,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._handle_complete()
             return
 
+        if path == "/api/folder/plan":
+            self._handle_folder_plan()
+            return
+
         self._send_json(404, {"ok": False, "error": "not found"})
 
     # ---------- 连通性探测：目的主机在不在、是不是它 ----------
@@ -655,6 +659,44 @@ class BridgeHandler(BaseHTTPRequestHandler):
         dest.mkdir(parents=True, exist_ok=True)
         return dest, rel
 
+    # ---------- 文件夹：接收「清单(表)+文件列表」，接收方新建文件夹并整理 ----------
+    def _handle_folder_plan(self):
+        """手机端先把文件夹的「表」发过来：{folder: 名字, files: [{relPath, size}]}
+        电脑端只做校验并确认，真正建目录/整理是文件到达时按表做。"""
+        payload = self._json_body()
+        folder = sanitize_filename(payload.get("folder") or "未命名文件夹")
+        files = payload.get("files") or []
+        if not isinstance(files, list):
+            self._send_json(400, {"ok": False, "error": "files 必须是数组"})
+            return
+        clean = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            rel = sanitize_relpath(str(f.get("relPath") or ""))
+            if not rel:
+                continue
+            clean.append({"relPath": rel, "size": int(f.get("size") or 0)})
+        total = sum(x["size"] for x in clean)
+        print(f"[{now_str()}] 收到文件夹清单：{folder}（{len(clean)} 个文件，{total} 字节）")
+        self._send_json(200, {
+            "ok": True,
+            "folder": folder,
+            "files": clean,
+            "count": len(clean),
+            "totalBytes": total,
+        })
+
+    def _folder_dest(self, folder: str) -> tuple:
+        """文件夹落盘根：保存根目录/文件夹名（限制在根内）。"""
+        root = self.server.save_root
+        name = sanitize_filename(folder or "未命名文件夹")
+        dest = (root / name).resolve()
+        if not is_under(dest, root) or dest == root.resolve():
+            dest = root / "文件夹"
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest, "." if dest == root else str(dest.relative_to(root)).replace("\\", "/")
+
     # ---------- 一次性上传 ----------
     def _handle_upload(self):
         meta = self._meta()
@@ -787,10 +829,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _store_file(self, filename, data, meta=None):
         meta = meta or {}
         filename = sanitize_filename(filename)
-        dest_dir, rel = self._resolve_target_dir(meta)
-        dest_dir.mkdir(parents=True, exist_ok=True)
 
-        target = ensure_unique(dest_dir, filename)
+        folder = (meta.get("folder") or "").strip()
+        if folder:
+            # 文件夹模式：接收方按「表」新建目录结构：<根>/<folder>/<relPath 的目录>
+            base, base_rel = self._folder_dest(folder)
+            rel_path = sanitize_relpath(meta.get("relPath") or filename) or filename
+            rel_dir = os.path.dirname(rel_path)
+            dest_dir = (base / rel_dir).resolve() if rel_dir else base
+            if not is_under(dest_dir, base):
+                dest_dir = base
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            rel = f"{base_rel}/{rel_path}".replace("\\", "/") if base_rel != "." else rel_path
+            target = ensure_unique(dest_dir, os.path.basename(rel_path))
+        else:
+            dest_dir, rel = self._resolve_target_dir(meta)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            target = ensure_unique(dest_dir, filename)
+
         target.write_bytes(data)
 
         record = {

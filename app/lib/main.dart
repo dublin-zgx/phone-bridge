@@ -507,6 +507,83 @@ class _HomePageState extends State<HomePage> {
     await _runUpload([p], names: [r.name]);
   }
 
+  /// 选一个文件夹：扫描出「表」→ 发清单 → 逐个文件按 relPath 传
+  Future<void> _pickFolder() async {
+    if (_conn != ConnState.reachable) {
+      _toast('先测试连通性');
+      return;
+    }
+    final dirPath = await FilePicker.platform.getDirectoryPath();
+    if (dirPath == null || dirPath.isEmpty) return;
+
+    final dir = Directory(dirPath);
+    final folderName = dir.uri.pathSegments.where((s) => s.isNotEmpty).last;
+    if (folderName.isEmpty) {
+      _toast('拿不到文件夹名字');
+      return;
+    }
+
+    // 扫描目录：生成 [{relPath, size}]
+    final files = <Map<String, dynamic>>[];
+    await for (final ent in dir.list(recursive: true, followLinks: false)) {
+      if (ent is File) {
+        final rel = ent.path.substring(dirPath.length).replaceAll('\\', '/').replaceFirst(RegExp(r'^/'), '');
+        files.add({'relPath': rel, 'size': await ent.length()});
+      }
+    }
+    if (files.isEmpty) {
+      _toast('这个文件夹是空的');
+      return;
+    }
+
+    final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
+    // (1) 先把「表」发过去，让接收方确认
+    try {
+      await api.folderPlan(folderName, files);
+    } catch (e) {
+      _toast('文件夹清单被拒：$e');
+      return;
+    }
+    _toast('已发送清单：$folderName（${files.length} 个文件）');
+
+    // (2) 逐个文件按 relPath 上传
+    setState(() {
+      _uploading = true;
+      _progress = 0;
+      _progressName = '$folderName（0/${files.length}）';
+    });
+    var done = 0;
+    for (final f in files) {
+      final rel = f['relPath'] as String;
+      final full = '$dirPath/$rel'.replaceAll('\\', '/');
+      setState(() => _progressName = '$folderName（${done + 1}/${files.length}）$rel');
+      try {
+        final res = await api.uploadFile(
+          full,
+          displayName: rel.split('/').last,
+          folder: folderName,
+          relPath: rel,
+          onProgress: (v) => setState(() => _progress = v),
+          onProgress2: (uid, _) { if (uid.isNotEmpty) _resumeIds[full] = uid; },
+        );
+        _resumeIds.remove(full);
+        setState(() {
+          _history.insert(0, UploadRecord(res.name, res.dir, res.size, DateTime.now()));
+        });
+      } catch (e) {
+        setState(() {
+          _history.insert(0, UploadRecord(rel, '-', 0, DateTime.now(), ok: false, error: '$e', path: full));
+        });
+      }
+      done++;
+    }
+    if (!mounted) return;
+    setState(() {
+      _uploading = false;
+      _progressName = '';
+    });
+  }
+
   Future<void> _pickImages() async {
     final list = await _picker.pickMultiImage();
     if (list.isEmpty) return;
@@ -543,6 +620,8 @@ class _HomePageState extends State<HomePage> {
               _targetCard(theme),
               const SizedBox(height: 16),
               _uploadSection(theme),
+              const SizedBox(height: 8),
+              _folderSection(theme),
               const SizedBox(height: 12),
               _downloadSection(theme),
             ] else
@@ -896,6 +975,22 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.folder_open),
             label: const Text('选文件'),
             style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 「传文件夹」按钮
+  Widget _folderSection(ThemeData theme) {
+    return Row(
+      children: [
+        Expanded(
+          child: FilledButton.tonalIcon(
+            onPressed: _pickFolder,
+            icon: const Icon(Icons.folder_copy_outlined),
+            label: const Text('传文件夹'),
+            style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
           ),
         ),
       ],

@@ -132,7 +132,7 @@ def main():
         j = json.loads(body)
         ck.ok(j.get("isPhoneBridge") is True, "正确前缀 isPhoneBridge=true")
         ck.ok(j.get("name") == "E2E-PC", "返回电脑名 E2E-PC")
-        ck.ok(j.get("protocol") == 4, "协议版本 v4", j.get("protocol"))
+        ck.ok(j.get("protocol") == 5, "协议版本 v5", j.get("protocol"))
         ck.ok(isinstance(j.get("allAddresses"), list), "带 allAddresses")
         code, body, _ = c.get("/api/ping", proto="other")
         j2 = json.loads(body)
@@ -222,6 +222,28 @@ def main():
         got = open(saved.get("path", ""), "rb").read() if os.path.exists(saved.get("path", "")) else b""
         ck.ok(saved.get("size") == len(resumable), "续传：最终大小一致")
         ck.ok(hashlib.sha256(got).hexdigest() == hashlib.sha256(resumable).hexdigest(), "续传：SHA 一致")
+
+        print("\n== 4c) 文件夹：清单(表) + 按表整理落盘 ==")
+        plan_body = json.dumps({"folder": "我的相册", "files": [
+            {"relPath": "2026/春节/a.jpg", "size": 5},
+            {"relPath": "2026/春节/b.jpg", "size": 6},
+            {"relPath": "说明.txt", "size": 3},
+        ]}).encode()
+        code, body = c.post("/api/folder/plan", plan_body, {"Content-Type": "application/json"})
+        pl = json.loads(body)
+        ck.ok(pl.get("ok") is True and pl.get("count") == 3, "文件夹清单被接受（3 个文件）", pl.get("count"))
+        ck.ok(pl.get("totalBytes") == 14, "文件夹清单总字节 14", pl.get("totalBytes"))
+
+        def up_folder2(rel, data):
+            meta = json.dumps({"name": rel.split("/")[-1], "relPath": rel, "folder": "我的相册"}, ensure_ascii=False)
+            code, body = c.post("/api/upload", data, {"X-Pb-Meta": urllib.parse.quote(meta)})
+            return json.loads(body)
+        j1 = up_folder2("2026/春节/a.jpg", b"AAAAA")
+        j2 = up_folder2("2026/春节/b.jpg", b"BBBBBB")
+        j3 = up_folder2("说明.txt", b"CCC")
+        ck.ok(os.path.exists(os.path.join(root, "我的相册", "2026", "春节", "a.jpg")), "文件夹：a.jpg 落到 我的相册/2026/春节/")
+        ck.ok(os.path.exists(os.path.join(root, "我的相册", "说明.txt")), "文件夹：说明.txt 落到 我的相册/")
+        ck.ok(j3.get("saved", {}).get("dir", "").startswith("我的相册"), "文件夹：dir 记录含 我的相册", j3.get("saved", {}).get("dir"))
 
         print("\n== 5) 同名去重 ==")
         c.post("/api/upload", b"1", meta_header("重名.jpg"))

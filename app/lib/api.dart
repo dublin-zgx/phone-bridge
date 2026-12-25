@@ -358,11 +358,20 @@ class BridgeApi {
     void Function(double)? onProgress,
     String? resumeOf,
     void Function(String uploadId, int offset)? onProgress2,
+    String? folder,
+    String? relPath,
   }) async {
     final file = File(filePath);
     final total = await file.length();
     final name = displayName ?? _basename(filePath);
-    final meta = jsonEncode({'name': name, 'total': total, 'target': target ?? ''});
+    final metaMap = <String, dynamic>{
+      'name': name,
+      'total': total,
+      'target': target ?? '',
+    };
+    if (folder != null && folder.isNotEmpty) metaMap['folder'] = folder;
+    if (relPath != null && relPath.isNotEmpty) metaMap['relPath'] = relPath;
+    final meta = jsonEncode(metaMap);
     onProgress2?.call(resumeOf ?? '', 0);
 
     // 小文件：一次性上传（带重试）
@@ -393,6 +402,8 @@ class BridgeApi {
 
     // 首次（或续传）init：带上旧 uploadId，服务端会告诉我们已收到多少
     final initBody = <String, dynamic>{'name': name, 'total': total, 'target': target ?? ''};
+    if (folder != null && folder.isNotEmpty) initBody['folder'] = folder;
+    if (relPath != null && relPath.isNotEmpty) initBody['relPath'] = relPath;
     if (uploadId.isNotEmpty) initBody['uploadId'] = uploadId;
 
     final initJson = await _withRetry(() async {
@@ -451,6 +462,19 @@ class BridgeApi {
     if (compJson['ok'] != true) throw Exception(compJson['error'] ?? '合并失败');
     return UploadResult.fromJson(
         (compJson['saved'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});
+  }
+
+  /// 文件夹：先把「表」发过去（接收方确认后再逐个文件按 relPath 上传）。
+  Future<Map<String, dynamic>> folderPlan(String folder, List<Map<String, dynamic>> files) async {
+    final body = jsonEncode({'folder': folder, 'files': files});
+    final j = await _withRetry(() async {
+      final r = await _http
+          .post(_u('/api/folder/plan'), headers: {'Content-Type': 'application/json'}, body: body)
+          .timeout(const Duration(seconds: 20));
+      return _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
+    });
+    if (j['ok'] != true) throw Exception(j['error'] ?? '文件夹清单被拒绝');
+    return j;
   }
 
   static String _basename(String p) {
