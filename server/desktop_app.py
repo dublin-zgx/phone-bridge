@@ -138,6 +138,10 @@ class DesktopApp:
         self._root = root
         self._ips = ips
 
+        # 安全层：自签名证书 + HTTPS（与命令行版一致）
+        cert_path, key_path, fp = bs.ensure_self_signed_cert(root / ".certs", ips, name=self.args.name)
+        https_ok = cert_path is not None and key_path is not None
+
         server = bs.ThreadingHTTPServer(("0.0.0.0", self._port), bs.BridgeHandler)
         server.friendly_name = self.args.name
         server.save_root = root
@@ -147,6 +151,18 @@ class DesktopApp:
         server.uploads = {}
         server.address = ips[0] if ips else ""
         server.lan_ips = ips
+        server.https_enabled = False
+        server.cert_fingerprint = ""
+        if https_ok and not getattr(self.args, "http", False):
+            try:
+                import ssl as _ssl
+                ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+                server.socket = ctx.wrap_socket(server.socket, server_side=True)
+                server.https_enabled = True
+                server.cert_fingerprint = fp
+            except Exception as e:
+                print(f"[证书] HTTPS 启动失败，退回 HTTP：{e}")
         self.server = server
 
         # UDP 自动发现
@@ -154,17 +170,20 @@ class DesktopApp:
             bs._discovery_state["name"] = self.args.name
             bs._discovery_state["port"] = self._port
             bs._discovery_state["ips"] = ips
+            bs._discovery_state["https"] = bool(server.https_enabled)
             bs.start_discovery_listener(self.stop_event)
 
         self.thread = threading.Thread(target=server.serve_forever, daemon=True)
         self.thread.start()
 
         # 界面刷新
-        first = f"http://{ips[0]}:{self._port}" if ips else f"http://127.0.0.1:{self._port}"
+        scheme = "https" if server.https_enabled else "http"
+        first = f"{scheme}://{ips[0]}:{self._port}" if ips else f"{scheme}://127.0.0.1:{self._port}"
         self.addr_var.set(first)
+        self.status_detail = (f"证书指纹：{server.cert_fingerprint}" if server.cert_fingerprint else "HTTP 模式（未加密）")
         self.status_var.set("运行中")
         self.status_label.configure(foreground="#1a7f37")
-        self.footer_var.set(f"保存根目录：{root}    端口：{self._port}")
+        self.footer_var.set(f"保存根目录：{root}    端口：{self._port}    {self.status_detail}")
         self._fill_rules()
         self._last_len = -1  # 强制刷新列表
 

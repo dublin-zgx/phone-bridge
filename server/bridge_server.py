@@ -19,6 +19,8 @@ import os
 import platform
 import re
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -99,6 +101,66 @@ _state_lock = threading.Lock()
 _recent = []
 
 
+def cert_fingerprint(cert_path) -> str:
+    """返回证书 DER 的 SHA-256 指纹（大写十六进制）。"""
+    import hashlib as _h
+    try:
+        data = Path(cert_path).read_bytes()
+    except Exception:
+        return ""
+    # PEM → DER 简单转换
+    try:
+        text = data.decode("ascii", "ignore")
+        if "-----BEGIN CERTIFICATE-----" in text:
+            import base64
+            b64 = text.split("-----BEGIN CERTIFICATE-----")[1].split("-----END CERTIFICATE-----")[0]
+            der = base64.b64decode("".join(b64.split()))
+            return _h.sha256(der).hexdigest().upper()
+    except Exception:
+        pass
+    return _h.sha256(data).hexdigest().upper()
+
+
+def ensure_self_signed_cert(cert_dir: Path, ips: list, name: str = "Phone Bridge"):
+    """确保有一对自签名证书（cert.pem / key.pem）。
+    优先用 openssl 生成；没有 openssl 就返回 (None, None)（退回 http）。
+    返回 (cert_path, key_path, fingerprint)。"""
+    cert_dir = Path(cert_dir)
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = cert_dir / "cert.pem"
+    key_path = cert_dir / "key.pem"
+
+    if cert_path.exists() and key_path.exists():
+        fp = cert_fingerprint(cert_path)
+        if fp:
+            return cert_path, key_path, fp
+
+    # 用 openssl 生成自签名证书（含 SAN，覆盖本机所有 LAN IP + localhost）
+    try:
+        san = ["DNS:localhost", "IP:127.0.0.1"]
+        for ip in ips or []:
+            san.append(f"IP:{ip}")
+        san_txt = ",".join(san)
+        cmd = [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key_path), "-out", str(cert_path),
+            "-days", "3650", "-subj", f"/CN={name}",
+            "-addext", f"subjectAltName={san_txt}",
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            # 老版本 openssl 可能不支持 -addext
+            cmd = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                   "-keyout", str(key_path), "-out", str(cert_path), "-days", "3650",
+                   "-subj", f"/CN={name}"]
+            subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if cert_path.exists() and key_path.exists():
+            return cert_path, key_path, cert_fingerprint(cert_path)
+    except Exception as e:
+        print(f"[证书] 生成自签名证书失败：{e}（将退回 HTTP 模式）")
+    return None, None, ""
+
+
 def now_str():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -139,6 +201,7 @@ def _build_discovery_reply():
         "port": _discovery_state.get("port", 0),
         "ips": _discovery_state.get("ips", []),
         "os": platform.system(),
+        "https": bool(_discovery_state.get("https", False)),
     }, ensure_ascii=False).encode("utf-8")
 
 
@@ -442,6 +505,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "serverTime": now_str(),
             "greeting": f"我是 {name}（{local_ip}）",
             "port": self.server.server_address[1] if self.server.server_address else 0,
+            "https": bool(getattr(self.server, "https_enabled", False)),
+            "certFingerprint": getattr(self.server, "cert_fingerprint", ""),
         })
 
     # ---------- 自定义保存路径：列出电脑上的目录 ----------
@@ -796,6 +861,7 @@ def main():
     parser.add_argument("--root", default=None, help="保存根目录，默认在当前目录的「手机传过来」")
     parser.add_argument("--no-discovery", action="store_true", help="关闭 UDP 自动发现（默认开启）")
     parser.add_argument("--rules", default=None, help="落盘规则文件（JSON），默认读保存根目录旁的 rules.json")
+    parser.add_argument("--http", action="store_true", help="强制用 HTTP（默认 HTTPS + 证书指纹）")
     args = parser.parse_args()
 
     root = Path(args.root).expanduser().resolve() if args.root else (Path(__file__).resolve().parent / "手机传过来")
@@ -826,6 +892,10 @@ def main():
 
     ips = get_lan_ips()
 
+    # 安全层：生成自签名证书，给 HTTPS 用（手机端会校验指纹）
+    cert_path, key_path, fp = ensure_self_signed_cert(root / ".certs", ips, name=args.name)
+    https_ok = cert_path is not None and key_path is not None
+
     server = ThreadingHTTPServer(("0.0.0.0", args.port), BridgeHandler)
     server.friendly_name = args.name
     server.save_root = root
@@ -835,12 +905,25 @@ def main():
     server.uploads = {}
     server.address = ips[0] if ips else ""
     server.lan_ips = ips
+    server.https_enabled = False
+    server.cert_fingerprint = ""
+
+    if https_ok and not args.http:
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            server.https_enabled = True
+            server.cert_fingerprint = fp
+        except Exception as e:
+            print(f"[证书] HTTPS 启动失败，退回 HTTP：{e}")
 
     # UDP 自动发现：手机开了热点、电脑连热点时，手机不知道电脑的新 IP，靠它自己找到
     stop_event = threading.Event()
     _discovery_state["name"] = args.name
     _discovery_state["port"] = args.port
     _discovery_state["ips"] = ips
+    _discovery_state["https"] = bool(getattr(server, "https_enabled", False))
     discovery_ok = False
     if not args.no_discovery:
         discovery_ok = start_discovery_listener(stop_event) is not None
@@ -854,9 +937,13 @@ def main():
         print(f"    {r.get('name','')} [{m}] → {root / (r.get('dir') or '文件')}")
     print("-" * 60)
     print("  手机端地址（电脑有几张网卡就有几个，手机走哪个网就用哪个）:")
+    scheme = "https" if server.https_enabled else "http"
     for ip in ips:
-        print(f"    http://{ip}:{args.port}")
-    print(f"  本机浏览器查看:        http://127.0.0.1:{args.port}")
+        print(f"    {scheme}://{ip}:{args.port}")
+    print(f"  本机浏览器查看:        {scheme}://127.0.0.1:{args.port}")
+    if server.https_enabled:
+        print(f"  证书指纹(SHA-256):     {server.cert_fingerprint}")
+        print("  （手机端首次连接会校验证书指纹；浏览器会提示自签名证书，点继续即可）")
     print("-" * 60)
     print("  保持本窗口开启；手机与电脑需在同一个 Wi-Fi 或热点下。")
     print("  手机端可先「测试连通性」，再改目标文件夹，再上传。")

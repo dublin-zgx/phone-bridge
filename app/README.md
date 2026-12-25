@@ -25,12 +25,12 @@ phone-bridge/
 
 > 桌面窗口用的是 Python 自带的 Tkinter。如果你的 Python 没带它（报 `No module named tkinter`），
 > 去 python.org 装一个标准 Python（默认带 tkinter），或者改用 `start-server.bat`（命令行服务，
-> 同样能传，手机浏览器打开 `http://电脑IP:8765` 也能用）。
+> 同样能传，手机浏览器打开 `https://电脑IP:8765` 也能用）。
 
 或者命令行方式：双击 `start-server.bat`，窗口会打印类似：
 
 ```
-  手机 App 里填这个地址:  http://192.168.1.129:8765
+  手机 App 里填这个地址:  https://192.168.1.129:8765
 ```
 
 3. 保持窗口开着。文件**按提前设好的规则自动归类**（改 `server/rules.json` 即可定制）：
@@ -50,7 +50,7 @@ phone-bridge/手机传过来/
 `match` 写 `["*"]` 表示兜底。改完重启服务生效（启动时控制台会打印当前规则）。
 启动时也可用 `--rules 你的规则.json` 指定。
 
-同名文件自动变成 `名字 (1).jpg`，不会覆盖。电脑浏览器打开 `http://127.0.0.1:8765`
+同名文件自动变成 `名字 (1).jpg`，不会覆盖。电脑浏览器打开 `https://127.0.0.1:8765`
 能看到最近收到的清单。
 
 ## 二、生成并安装手机 App
@@ -116,7 +116,7 @@ flutter build apk --release
 6. 反向传输：点「从电脑下载」→ 浏览电脑上保存根目录以内的文件 → 点一个文件下载。
    自动按类型落位：**图片存到相册**，**其他文件存到手机「文件」**（iPhone 记法见下）。
 
-> **不想装 App 也可以**：手机浏览器直接打开 `http://电脑IP:8765`（电脑端窗口里打印的地址），
+> **不想装 App 也可以**：手机浏览器直接打开 `https://电脑IP:8765`（电脑端窗口里打印的地址），
 > 页面顶部有一个上传表单（选文件 → 上传），传完同样按 rules.json 自动归类。零安装、零签名。
 
 ## 四、电脑连手机热点时怎么传
@@ -157,6 +157,33 @@ flutter build apk --release
   方便双方对得上；改规则只改电脑上的 `rules.json` 或 `--rules`，手机端不用动。
 - 高级：某次确实想指定电脑上的确切落点，用「另存到指定处」传 `target`，
   否则去掉这个选择，全程走规则。
+
+## 六½、安全（HTTPS + 证书指纹）
+
+- 电脑端默认用 **HTTPS**（自签名证书，首次启动自动生成在 `.certs/`）。
+- 手机端 `ping` 会拿到电脑端证书的 **SHA-256 指纹**：
+  - 第一次连接 → 记住这台主机的指纹（按主机 URL 存本地）；
+  - 之后每次 → 校验证书指纹是否一致，**变了直接拒绝并提示**（防止有人中间人/换了证书）。
+- 电脑端窗口/启动日志会打印当前指纹，方便你人工核对。
+- 需要退回 HTTP 时：命令行 `--http`。
+- 浏览器打开 `https://电脑IP:8765` 会提示自签名证书，点「继续访问」即可（它是你自己的电脑）。
+
+**手机端在这个安全模型里做什么**：给 `dart:io HttpClient` 装 `badCertificateCallback`，
+只认指纹匹配的那张证书（用 `crypto` 包对证书 DER 算 SHA-256）；启动/连接时把指纹存进
+SharedPreferences，下次核对。
+
+## 六¾、iOS 分享扩展（从相册/微信直接分享到电脑）
+
+- 源码在 `app/ios_share/ShareExtension/`（Swift）：
+  - `ShareViewController.swift`：从分享菜单取图片/文件/文本 → 读设置里的电脑地址 → 直接
+    POST 到 `https://电脑IP:8765/api/upload`（与主 App 同一接口、同一 meta 格式）。
+  - `Info.plist`：声明 `NSExtensionPointIdentifier = com.apple.share-services`，
+    接受图片(≤50)/文件(≤20)/文本。
+- CI 里用 `xcodeproj` gem（`add_share_extension.rb`）在 macOS runner 上**自动**把它加进
+  Runner 工程（新建 ShareExtension target + Embed Foundation Extensions + App Group）。
+- 装好后：相册点「分享」→ 底部/右侧会看到 **Phone Bridge** → 点它 → 自动传到你电脑。
+  微信里长按图片→转发→更多→也能看到（iOS 系统分享面板）。
+- 前提：App 里已经连过一次电脑（扩展共享的是同一份电脑地址设置）。
 
 ## 七、完整流程一览（按顺序）
 

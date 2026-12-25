@@ -126,6 +126,25 @@ void main() {
     });
   });
 
+  group('证书指纹规范化', () {
+    test('去空格、冒号、转大写', () {
+      expect(BridgeApi.normalizeFingerprint('aa:bb:cc'), 'AABBCC');
+      expect(BridgeApi.normalizeFingerprint('  ab cd ef '), 'ABCDEF');
+      expect(BridgeApi.normalizeFingerprint(''), '');
+      expect(BridgeApi.normalizeFingerprint(null), '');
+    });
+
+    test('ping 解析出 certFingerprint / https', () {
+      final p = PingResult.fromJson({
+        'isPhoneBridge': true,
+        'https': true,
+        'certFingerprint': 'ABCDEF',
+      });
+      expect(p.https, isTrue);
+      expect(p.certFingerprint, 'ABCDEF');
+    });
+  });
+
   group('常量约定', () {
     test('proto 前缀与分块大小', () {
       expect(protoPrefix, 'phone-bridge');

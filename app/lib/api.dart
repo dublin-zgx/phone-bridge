@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart' as io_http;
 
 /// 与服务端约定：小块直接一次传，大块分块传。
 const int chunkSize = 512 * 1024; // 512KB
@@ -62,6 +64,8 @@ class PingResult {
   final String serverTime;
   final int port;
   final List<String> allAddresses;
+  final bool https;
+  final String certFingerprint;
 
   PingResult({
     required this.isPhoneBridge,
@@ -76,6 +80,8 @@ class PingResult {
     required this.serverTime,
     required this.port,
     required this.allAddresses,
+    required this.https,
+    required this.certFingerprint,
   });
 
   factory PingResult.fromJson(Map<String, dynamic> j) => PingResult(
@@ -93,6 +99,8 @@ class PingResult {
         allAddresses: ((j['allAddresses'] as List?) ?? [])
             .map((e) => e.toString())
             .toList(),
+        https: _toBool(j['https']),
+        certFingerprint: (j['certFingerprint'] ?? '').toString(),
       );
 
   /// 对方是不是「比较新的」Phone Bridge（协议版本 >= 3）
@@ -179,7 +187,40 @@ class FsListing {
 }
 
 class BridgeApi {
-  BridgeApi(this.baseUrl);
+  BridgeApi(this.baseUrl, {this.fingerprint});
+
+  /// 期望的证书 SHA-256 指纹（大写十六进制）。给定时做「证书固定」：
+  /// 只信任指纹与它一致的那张证书。为空时（http，或首次尚未拿到指纹）不校验。
+  final String? fingerprint;
+
+  http.Client? _client;
+
+  /// 带证书固定的 http 客户端（仅 https 时需要）。
+  http.Client get _http => _client ??= _buildClient();
+
+  http.Client _buildClient() {
+    final b = baseUrl.endsWith('/') ? baseUrl.substring(0, baseUrl.length - 1) : baseUrl;
+    if (!b.startsWith('https://')) return http.Client();
+
+    final expected = (fingerprint ?? '').trim().toUpperCase();
+    final hc = HttpClient();
+    hc.badCertificateCallback = (X509Certificate cert, String host, int port) {
+      if (expected.isEmpty) return true; // 还没固定（首次）→ 先放行，拿到指纹后再固定
+      try {
+        final digest = crypto.sha256.convert(cert.der).toString().toUpperCase();
+        return digest == expected;
+      } catch (_) {
+        return false;
+      }
+    };
+    return io_http.IOClient(hc);
+  }
+
+  /// 把字符串形式的证书指纹规范化（去空格/冒号、大写）
+  static String normalizeFingerprint(String? fp) {
+    if (fp == null) return '';
+    return fp.replaceAll(RegExp(r'[\s:]'), '').toUpperCase();
+  }
 
   /// 解析服务端响应体为 Map；不是 JSON 就返回 null（别让界面崩）。
   static Map<String, dynamic>? _decodeJson(List<int> bytes) {
@@ -201,7 +242,7 @@ class BridgeApi {
 
   /// 连通性探测：目的主机在不在、是不是它。
   Future<PingResult> ping() async {
-    final r = await http
+    final r = await _http
         .get(_u('/api/ping', {'proto': protoPrefix}))
         .timeout(const Duration(seconds: 3));
     final j = _decodeJson(r.bodyBytes);
@@ -235,7 +276,8 @@ class BridgeApi {
           // 用「实际收到应答的那个源地址」最可靠——手机走哪个网卡，源地址就是哪个
           final srcIp = dg.address.address;
           final portStr = port > 0 ? '$port' : '8765';
-          final url = 'http://$srcIp:$portStr';
+          final useHttps = j['https'] == true;
+          final url = '${useHttps ? 'https' : 'http'}://$srcIp:$portStr';
           found[url] = DiscoveredHost(
             url: url,
             name: name.isEmpty ? srcIp : name,
@@ -267,7 +309,7 @@ class BridgeApi {
 
   /// 查询服务端当前配置（保存根目录、默认分类目录）。
   Future<Map<String, dynamic>> config() async {
-    final r = await http.get(_u('/api/config')).timeout(const Duration(seconds: 5));
+    final r = await _http.get(_u('/api/config')).timeout(const Duration(seconds: 5));
     return _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
   }
 
@@ -277,7 +319,7 @@ class BridgeApi {
     final q = <String, String>{};
     if (path.isNotEmpty) q['path'] = path;
     if (includeFiles) q['include_files'] = '1';
-    final r = await http
+    final r = await _http
         .get(_u('/api/fs/list', q.isEmpty ? null : q))
         .timeout(const Duration(seconds: 8));
     final j = _decodeJson(r.bodyBytes);
@@ -305,7 +347,7 @@ class BridgeApi {
     // 小文件：一次性上传
     if (total <= chunkSize) {
       final bytes = await file.readAsBytes();
-      final r = await http
+      final r = await _http
           .post(
             _u('/api/upload'),
             headers: {
@@ -323,7 +365,7 @@ class BridgeApi {
     }
 
     // 大文件：分块
-    final initResp = await http
+    final initResp = await _http
         .post(
           _u('/api/upload/init'),
           headers: {'Content-Type': 'application/json'},
@@ -342,7 +384,7 @@ class BridgeApi {
         await raf.setPosition(offset);
         final chunk = await raf.read(chunkSize);
         if (chunk.isEmpty) break;
-        final r = await http
+        final r = await _http
             .post(
               _u('/api/upload/chunk', {'uploadId': uploadId, 'offset': '$offset'}),
               headers: {'Content-Type': 'application/octet-stream'},
@@ -358,7 +400,7 @@ class BridgeApi {
       await raf.close();
     }
 
-    final compResp = await http
+    final compResp = await _http
         .post(
           _u('/api/upload/complete'),
           headers: {'Content-Type': 'application/json'},
@@ -381,7 +423,7 @@ class BridgeApi {
   /// [targetPath] 是电脑上的绝对路径，必须在保存根目录以内（服务端有校验）。
   /// 图片保存到相册、其他文件保存到「文件」由调用方按 isImage 决定。
   Future<DownloadResult> downloadFile(String targetPath) async {
-    final r = await http
+    final r = await _http
         .get(_u('/api/download', {'path': targetPath}))
         .timeout(const Duration(seconds: 60));
     if (r.statusCode != 200) {
@@ -402,7 +444,7 @@ class BridgeApi {
 
   /// 下载并返回原始字节（供保存到相册使用）
   Future<Uint8List> downloadBytes(String targetPath) async {
-    final r = await http
+    final r = await _http
         .get(_u('/api/download', {'path': targetPath}))
         .timeout(const Duration(seconds: 60));
     if (r.statusCode != 200) {

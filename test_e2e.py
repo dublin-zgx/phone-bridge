@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,15 +43,23 @@ def free_port():
 
 
 class Client:
-    def __init__(self, base):
+    def __init__(self, base, insecure=False):
         self.base = base
+        self._ctx = None
+        if insecure:
+            self._ctx = ssl._create_unverified_context()
+
+    def _open(self, req, timeout):
+        if self._ctx is not None:
+            return urllib.request.urlopen(req, timeout=timeout, context=self._ctx)
+        return urllib.request.urlopen(req, timeout=timeout)
 
     def get(self, endpoint, **q):
         url = self.base + endpoint
         if q:
             url += "?" + urllib.parse.urlencode(q)
         try:
-            with urllib.request.urlopen(url, timeout=10) as r:
+            with self._open(url, 10) as r:
                 return r.status, r.read(), dict(r.headers)
         except urllib.error.HTTPError as e:
             body = e.read()
@@ -64,7 +73,7 @@ class Client:
         h.update(headers or {})
         req = urllib.request.Request(self.base + path, data=data, headers=h, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with self._open(req, 30) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
@@ -103,8 +112,8 @@ def main():
         [sys.executable, SERVER, "--port", str(port), "--root", root, "--name", "E2E-PC"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
     )
-    base = f"http://127.0.0.1:{port}"
-    c = Client(base)
+    base = f"https://127.0.0.1:{port}"
+    c = Client(base, insecure=True)
     ck = Checker()
     try:
         # 等端口就绪
@@ -113,7 +122,7 @@ def main():
                 c.get("/api/ping", proto="phone-bridge")
                 break
             except Exception:
-                time.sleep(0.2)
+                time.sleep(0.3)
         else:
             print("服务没起来")
             return 1
@@ -128,6 +137,10 @@ def main():
         code, body, _ = c.get("/api/ping", proto="other")
         j2 = json.loads(body)
         ck.ok(j2.get("isPhoneBridge") is False, "错误前缀 isPhoneBridge=false")
+
+        ck.ok(j.get("https") is True, "ping 报告使用 HTTPS")
+        fp = j.get("certFingerprint") or ""
+        ck.ok(isinstance(fp, str) and len(fp) == 64, "ping 返回 64 位证书指纹", fp[:12])
 
         print("\n== 2) 配置 /api/config ==")
         code, body, _ = c.get("/api/config")

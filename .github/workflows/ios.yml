@@ -49,6 +49,12 @@ jobs:
           cp lib/main.dart lib/api.dart ios_gen/lib/
           # 也带上单元测试（让下一步 flutter test 能跑）
           mkdir -p ios_gen/test && cp test/*.dart ios_gen/test/ 2>/dev/null || true
+          # 复制分享扩展（ShareExtension）源码到 ios 工程，等会儿用 ruby 注入 target
+          if [ -d ios_share/ShareExtension ]; then
+            mkdir -p ios_gen/ios/ShareExtension
+            cp ios_share/ShareExtension/* ios_gen/ios/ShareExtension/
+            echo "已复制 ShareExtension 源码"
+          fi
           # 合并 iOS 权限键（不整份覆盖 Flutter 生成的 Info.plist）
           PB=/usr/libexec/PlistBuddy
           P=ios_gen/ios/Runner/Info.plist
@@ -90,6 +96,18 @@ jobs:
           set +e
           flutter test --reporter expanded 2>&1 | tail -40
           echo "::notice::flutter test rc=${PIPESTATUS[0]}"
+
+      - name: Inject ShareExtension target (xcodeproj)
+        working-directory: app/ios_gen
+        continue-on-error: true
+        run: |
+          set +e
+          if [ -f ../ios_share/add_share_extension.rb ]; then
+            ruby ../ios_share/add_share_extension.rb "$PWD/ios" "group.com.example.phone_bridge" 2>&1 | tail -30
+            echo "::notice::share extension injection rc=${PIPESTATUS[0]}"
+          else
+            echo "没有 ios_share，跳过 ShareExtension"
+          fi
 
       - name: Ensure CocoaPods installed
         run: |

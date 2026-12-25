@@ -163,6 +163,28 @@ class _HomePageState extends State<HomePage> {
     await prefs.setString(_prefsTargetKey, _targetRel);
   }
 
+  /// 取某台主机已固定的证书指纹（没有就返回空串 = 还没固定）
+  Future<String> _fpFor(String url) async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getString(_fpKey(url)) ?? '').trim();
+  }
+
+  /// 点「证书指纹」这一行 → 忘记当前主机的指纹（电脑端重装证书后用）
+  Future<void> _forgetFp() async {
+    final url = _normUrl();
+    if (url.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_fpKey(url));
+    _toast('已忘记这台主机的证书指纹，下次连接会重新记录');
+  }
+
+  Future<void> _rememberFp(String url, String? fp) async {
+    final norm = (fp ?? '').trim().toUpperCase();
+    if (norm.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_fpKey(url), norm);
+  }
+
   /// 把一台主机加进常用列表（按地址去重，更新时间与显示名）
   Future<void> _rememberHost(String url, String name) async {
     final norm = url.trim();
@@ -207,10 +229,17 @@ class _HomePageState extends State<HomePage> {
         .showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 2)));
   }
 
+  /// 指纹太长，界面上显示前 8 后 8 位；完整值在电脑端窗口能看到
+  static String _shortFp(String fp) {
+    final f = fp.trim().toUpperCase();
+    if (f.length <= 20) return f;
+    return '${f.substring(0, 8)}…${f.substring(f.length - 8)}';
+  }
+
   String _normUrl() {
     var u = _urlCtrl.text.trim();
     if (u.isEmpty) return u;
-    if (!u.startsWith('http://') && !u.startsWith('https://')) u = 'http://$u';
+    if (!u.startsWith('http://') && !u.startsWith('https://')) u = 'https://$u';
     return u;
   }
 
@@ -228,7 +257,7 @@ class _HomePageState extends State<HomePage> {
     });
 
     try {
-      final api = BridgeApi(url);
+      final api = BridgeApi(url, fingerprint: await _fpFor(url));
       final p = await api.ping();
       if (!mounted) return;
 
@@ -254,6 +283,21 @@ class _HomePageState extends State<HomePage> {
               .toList();
         }
       } catch (_) {}
+
+      // 证书指纹：首次记录，之后校验（变了就说明不是原来那台/被换了证书）
+      final newFp = BridgeApi.normalizeFingerprint(p.certFingerprint);
+      if (newFp.isNotEmpty) {
+        final oldFp = await _fpFor(url);
+        if (oldFp.isNotEmpty && oldFp != newFp) {
+          if (!mounted) return;
+          setState(() {
+            _conn = ConnState.wrongHost;
+            _connMsg = '⚠ 证书指纹变了：这台电脑可能不是之前那台，或有人在中间。旧 $oldFp 新 $newFp';
+          });
+          return;
+        }
+        await _rememberFp(url, newFp);
+      }
 
       if (!mounted) return;
       // 老版本电脑端（协议 < 3）部分功能不可用，给个提示
@@ -303,7 +347,7 @@ class _HomePageState extends State<HomePage> {
       _toast('先测一次连通性，才能读到电脑上的目录');
       return;
     }
-    final api = BridgeApi(_normUrl());
+    final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
     FsListing listing;
     try {
       final start = (_targetRel.isEmpty || _targetRel == '__root__')
@@ -345,7 +389,7 @@ class _HomePageState extends State<HomePage> {
       _toast('先测试连通性');
       return;
     }
-    final api = BridgeApi(_normUrl());
+    final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
     _toast('正在下载 ${item.name} …');
     try {
       final dl = await api.downloadFile(item.path);
@@ -384,7 +428,7 @@ class _HomePageState extends State<HomePage> {
       _toast('先测一次连通性，才能读到电脑上的文件');
       return;
     }
-    final api = BridgeApi(_normUrl());
+    final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
     FsListing listing;
     try {
       listing = await api.listDir(
@@ -411,7 +455,7 @@ class _HomePageState extends State<HomePage> {
       _toast('先测试连通性，确认目的主机在线');
       return;
     }
-    final api = BridgeApi(_normUrl());
+    final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
     setState(() {
       _uploading = true;
       _progress = 0;
@@ -566,7 +610,7 @@ class _HomePageState extends State<HomePage> {
                     controller: _urlCtrl,
                     decoration: const InputDecoration(
                       labelText: '电脑地址',
-                      hintText: 'http://192.168.1.x:8765',
+                      hintText: 'https://192.168.1.x:8765',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
@@ -623,6 +667,9 @@ class _HomePageState extends State<HomePage> {
                 _ping!.address.isEmpty ? '-' : '${_ping!.address}:${_ping!.port}'),
             _infoLine(theme, '你的手机 IP', _ping!.clientIp),
             _infoLine(theme, '协议版本', 'v${_ping!.protocol}'),
+            _infoLine(theme, '连接', _ping!.https ? 'HTTPS（已加密）' : 'HTTP（未加密）'),
+            if ((_ping!.certFingerprint).isNotEmpty)
+              _infoLine(theme, '证书指纹', _shortFp(_ping!.certFingerprint), onTap: _forgetFp),
           ],
           if (_ping == null && _hosts.isEmpty && !_addrExpanded) ...[
             const SizedBox(height: 10),
@@ -678,8 +725,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _infoLine(ThemeData theme, String k, String v) {
-    return Padding(
+  Widget _infoLine(ThemeData theme, String k, String v, {VoidCallback? onTap}) {
+    final row = Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -694,6 +741,7 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     );
+    return onTap == null ? row : InkWell(onTap: onTap, child: row);
   }
 
   Widget _targetCard(ThemeData theme) {
