@@ -98,12 +98,18 @@ jobs:
         working-directory: app/ios_gen
         run: |
           set -euo pipefail
-          APP="./build/ios/iphoneos/Runner.app"
-          if [ ! -d "$APP" ]; then
-            echo "找不到 $APP，构建产物目录："
-            find build/ios -maxdepth 3 -type d | head -30
+          # 不同的 Flutter/Xcode 版本产物目录不一样（build/ios/iphoneos/Runner.app 或
+          # build/ios/Release-iphoneos/Runner.app），直接找真正的 Runner.app，避免写死路径。
+          APP=$(find build/ios -type d -name "Runner.app" 2>/dev/null | head -1)
+          if [ -z "$APP" ]; then
+            echo "找不到 Runner.app，构建产物目录（build/ios 下）："
+            find build/ios -maxdepth 4 -type d 2>/dev/null | head -40
+            echo "整个 build 顶层："
+            ls -la build 2>/dev/null | head
             exit 1
           fi
+          echo "找到 APP=$APP"
+          rm -rf build/ipa
           mkdir -p build/ipa/Payload
           cp -R "$APP" build/ipa/Payload/Runner.app
           (cd build/ipa && zip -qry ../app-unsigned.ipa Payload)
