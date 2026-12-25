@@ -118,10 +118,12 @@ jobs:
 
           rm -rf build/ipa
           mkdir -p build/ipa/Payload
-          cp -R "$APP" build/ipa/Payload/Runner.app; echo "cp rc=$?"
+          cp -R "$APP" build/ipa/Payload/Runner.app; CP_RC=$?
+          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload); ZIP_RC=$?
+          IPA_SIZE=$(stat -f%z build/ios/app-unsigned.ipa 2>/dev/null || echo NA)
+          echo "cp=$CP_RC zip=$ZIP_RC ipa_size=$IPA_SIZE"
+          echo "::error::DIAG app=$APP cp=$CP_RC zip=$ZIP_RC ipa_size=$IPA_SIZE"
           ls -la build/ipa/Payload/
-          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload); echo "zip rc=$?"
-          ls -lh build/ios/app-unsigned.ipa; echo "ls rc=$?"
           # 把定位结果写进文件，方便通过 artifact 拿到（日志匿名读不到）
           { echo "APP=$APP"; echo "---"; find build -maxdepth 4 -type d 2>/dev/null | sed -n '1,60p'; } > build/ios/debug.txt 2>/dev/null || true
 
