@@ -100,12 +100,14 @@ jobs:
           set -euo pipefail
           # 不同的 Flutter/Xcode 版本产物目录不一样（build/ios/iphoneos/Runner.app 或
           # build/ios/Release-iphoneos/Runner.app），直接找真正的 Runner.app，避免写死路径。
-          APP=$(find build/ios -type d -name "Runner.app" 2>/dev/null | head -1)
+          # 注意：不要用 `find | head` —— head 关闭管道会让 find 收到 SIGPIPE(141)，
+          # 在 set -o pipefail 下会直接失败。改用 -print -quit（找到即停）。
+          APP=$(find build/ios -type d -name "Runner.app" -print -quit 2>/dev/null)
           if [ -z "$APP" ]; then
-            echo "找不到 Runner.app，构建产物目录（build/ios 下）："
-            find build/ios -maxdepth 4 -type d 2>/dev/null | head -40
-            echo "整个 build 顶层："
-            ls -la build 2>/dev/null | head
+            echo "找不到 Runner.app，build/ios 目录树："
+            find build/ios -maxdepth 4 -type d 2>/dev/null | sed -n '1,40p' || true
+            echo "build 顶层："
+            ls -la build 2>/dev/null | sed -n '1,20p' || true
             exit 1
           fi
           echo "找到 APP=$APP"
