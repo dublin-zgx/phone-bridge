@@ -97,32 +97,33 @@ jobs:
       - name: Locate Runner.app and package unsigned IPA
         working-directory: app/ios_gen
         run: |
-          set -euo pipefail
-          # 找真正的 Runner.app（不同 Flutter/Xcode 版本目录不同：iphoneos / Release-iphoneos / archive/...）
-          # 注意不要用 `find | head`（SIGPIPE 141 + pipefail 会判失败），用 -print -quit 或 sed。
+          # 每一步都打印结果，不因 pipefail 静默中断
+          set +e
           APP=""
           for d in build/ios/iphoneos build/ios/Release-iphoneos build/ios/archive; do
             if [ -d "$d" ]; then
-              f=$(find "$d" -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null || true)
+              f=$(find "$d" -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null)
               if [ -n "$f" ]; then APP="$f"; break; fi
             fi
           done
           if [ -z "$APP" ]; then
-            APP=$(find build -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null || true)
+            APP=$(find build -maxdepth 6 -type d -name "Runner.app" -print -quit 2>/dev/null)
           fi
+          echo "APP=[$APP] rc=$?"
+          echo "--- build 目录树 ---"
+          find build -maxdepth 4 -type d 2>/dev/null | sed -n '1,40p'
           if [ -z "$APP" ]; then
-            echo "!!! 仍找不到 Runner.app。下面是 build 目录树："
-            find build -maxdepth 5 -type d 2>/dev/null | sed -n '1,60p' || true
-            echo "!!! 顶层："; ls -la 2>/dev/null | sed -n '1,30p' || true
-            exit 1
+            echo "STEP8_FAIL: Runner.app not found"; exit 1
           fi
-          echo "找到 APP=$APP"
+
           rm -rf build/ipa
           mkdir -p build/ipa/Payload
-          cp -R "$APP" build/ipa/Payload/Runner.app
-          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload)
-          ls -lh build/ios/app-unsigned.ipa
-          echo "IPA 大小: $(du -h build/ios/app-unsigned.ipa | cut -f1)"
+          cp -R "$APP" build/ipa/Payload/Runner.app; echo "cp rc=$?"
+          ls -la build/ipa/Payload/
+          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload); echo "zip rc=$?"
+          ls -lh build/ios/app-unsigned.ipa; echo "ls rc=$?"
+          # 把定位结果写进文件，方便通过 artifact 拿到（日志匿名读不到）
+          { echo "APP=$APP"; echo "---"; find build -maxdepth 4 -type d 2>/dev/null | sed -n '1,60p'; } > build/ios/debug.txt 2>/dev/null || true
 
       - name: Upload IPA artifact
         if: always()
@@ -132,6 +133,7 @@ jobs:
           # 仓库根目录下解析（upload-artifact 的 path 相对仓库根，不是 working-directory）
           path: |
             app/ios_gen/build/ios/app-unsigned.ipa
+            app/ios_gen/build/ios/debug.txt
             app/ios_gen/build/ios/**/Runner.app/Info.plist
           retention-days: 30
           if-no-files-found: warn
