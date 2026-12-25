@@ -103,31 +103,27 @@ jobs:
           exit $BUILD_RC
 
       - name: Locate Runner.app and package unsigned IPA
-        # 在仓库根执行，全盘找 Runner.app（不同 Flutter/Xcode 版本产物目录不同）
         run: |
           set +e
-          echo "PWD=$(pwd)"
-          echo "--- 找 Runner.app ---"
           APP=$(find "$GITHUB_WORKSPACE" -maxdepth 8 -type d -name "Runner.app" -print -quit 2>/dev/null)
+          if [ -z "$APP" ]; then echo "::error::DIAG2 Runner.app NOT FOUND"; exit 1; fi
           echo "APP=[$APP]"
-          echo "--- 顶层目录 ---"; ls -la
-          echo "--- app 目录 ---"; ls -la app 2>/dev/null
-          echo "--- app/ios_gen ---"; ls -la app/ios_gen 2>/dev/null
-          echo "--- app/ios_gen/build ---"; ls -la app/ios_gen/build 2>/dev/null
-          echo "--- 所有 build 目录 ---"; find "$GITHUB_WORKSPACE" -maxdepth 5 -type d -name build 2>/dev/null | sed -n '1,20p'
-          if [ -z "$APP" ]; then
-            echo "::error::DIAG2 Runner.app NOT FOUND anywhere in workspace"
-            exit 1
-          fi
-          echo "::error::DIAG2 app=$APP"
-          cd "$GITHUB_WORKSPACE/app/ios_gen"
-          rm -rf build/ipa
-          mkdir -p build/ipa/Payload
-          cp -R "$APP" build/ipa/Payload/Runner.app; CP_RC=$?
-          (cd build/ipa && zip -qry ../app-unsigned.ipa Payload); ZIP_RC=$?
-          IPA_SIZE=$(stat -f%z build/ios/app-unsigned.ipa 2>/dev/null || echo NA)
-          echo "::error::DIAG2 cp=$CP_RC zip=$ZIP_RC ipa_size=$IPA_SIZE"
-          ls -lh build/ios/app-unsigned.ipa 2>/dev/null
+
+          # 用绝对路径打包，不从 subshell cd 里用 ../ 相对路径（实测 zip 的 ../ 路径没落到预期位置）
+          WORK=$(mktemp -d)
+          mkdir -p "$WORK/Payload"
+          cp -R "$APP" "$WORK/Payload/Runner.app"; CP_RC=$?
+          ( cd "$WORK" && zip -r out.ipa Payload ) > "$WORK/zip.log" 2>&1; ZIP_RC=$?
+          IPA_TMP="$WORK/out.ipa"
+          IPA_SIZE=$(stat -f%z "$IPA_TMP" 2>/dev/null || echo NA)
+          echo "cp=$CP_RC zip=$ZIP_RC ipa_size=$IPA_SIZE"
+          echo "--- zip log ---"; cat "$WORK/zip.log"
+
+          if [ ! -f "$IPA_TMP" ]; then echo "::error::DIAG2 zip did not produce ipa"; exit 1; fi
+          # 放到 upload-artifact 的 glob 能命中的位置（仓库根相对）
+          cp "$IPA_TMP" "$GITHUB_WORKSPACE/app/ios_gen/build/ios/app-unsigned.ipa"
+          ls -lh "$GITHUB_WORKSPACE/app/ios_gen/build/ios/app-unsigned.ipa"
+          echo "::error::DIAG2 DONE ipa_size=$IPA_SIZE"
 
       - name: Upload IPA artifact
         if: always()
