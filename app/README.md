@@ -6,9 +6,11 @@
 
 ```
 phone-bridge/
-├─ start-server.bat              # 双击启动电脑端，窗口里会显示手机该填的地址
+├─ 启动桌面应用.bat              # 双击启动电脑端「桌面应用」（图形窗口，推荐）
+├─ start-server.bat              # 只开命令行服务（无 tkinter 时的备选），窗口里显示手机该填的地址
 ├─ server/
-│  └─ bridge_server.py           # 电脑端服务（零第三方依赖，Python 3.8+）
+│  ├─ desktop_app.py             # 电脑端桌面应用（Tkinter 窗口：状态/地址/规则/已收文件/启停）
+│  └─ bridge_server.py           # 电脑端服务核心（零第三方依赖，Python 3.8+）
 └─ app/                          # Flutter 手机端工程（iPhone / Android 通用）
    ├─ pubspec.yaml
    └─ lib/
@@ -18,8 +20,14 @@ phone-bridge/
 
 ## 一、启动电脑端
 
-1. 装好 Python 3（一般电脑自带 `py` 或 `python`）。
-2. 双击 `start-server.bat`，窗口会打印类似：
+**推荐：双击 `启动桌面应用.bat`** —— 会打开一个桌面窗口，显示：服务状态、手机要填的地址、
+落盘规则、最近收到的文件，还能停止/启动服务、打开保存目录。
+
+> 桌面窗口用的是 Python 自带的 Tkinter。如果你的 Python 没带它（报 `No module named tkinter`），
+> 去 python.org 装一个标准 Python（默认带 tkinter），或者改用 `start-server.bat`（命令行服务，
+> 同样能传，手机浏览器打开 `http://电脑IP:8765` 也能用）。
+
+或者命令行方式：双击 `start-server.bat`，窗口会打印类似：
 
 ```
   手机 App 里填这个地址:  http://192.168.1.129:8765
