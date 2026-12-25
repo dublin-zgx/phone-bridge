@@ -81,7 +81,7 @@ class PingResult {
   factory PingResult.fromJson(Map<String, dynamic> j) => PingResult(
         isPhoneBridge: j['isPhoneBridge'] == true,
         app: (j['app'] ?? '').toString(),
-        protocol: j['protocol'] is int ? j['protocol'] : 0,
+        protocol: _toInt(j['protocol']),
         name: (j['name'] ?? '').toString(),
         hostname: (j['hostname'] ?? '').toString(),
         os: (j['os'] ?? '').toString(),
@@ -89,11 +89,30 @@ class PingResult {
         clientIp: (j['clientIp'] ?? '').toString(),
         greeting: (j['greeting'] ?? '').toString(),
         serverTime: (j['serverTime'] ?? '').toString(),
-        port: j['port'] is int ? j['port'] : 0,
+        port: _toInt(j['port']),
         allAddresses: ((j['allAddresses'] as List?) ?? [])
             .map((e) => e.toString())
             .toList(),
       );
+
+  /// 对方是不是「比较新的」Phone Bridge（协议版本 >= 3）
+  bool get isModern => protocol >= 3;
+}
+
+/// 把任意值转成 int（兼容 JSON 里可能出现的字符串/浮点数）
+int _toInt(dynamic v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  if (v is String) return int.tryParse(v) ?? 0;
+  return 0;
+}
+
+/// 把任意值转成 bool
+bool _toBool(dynamic v) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  if (v is String) return v == '1' || v.toLowerCase() == 'true';
+  return false;
 }
 
 /// 目录列表项
@@ -162,6 +181,16 @@ class FsListing {
 class BridgeApi {
   BridgeApi(this.baseUrl);
 
+  /// 解析服务端响应体为 Map；不是 JSON 就返回 null（别让界面崩）。
+  static Map<String, dynamic>? _decodeJson(List<int> bytes) {
+    if (bytes.isEmpty) return null;
+    try {
+      final v = jsonDecode(utf8.decode(bytes));
+      if (v is Map) return v.cast<String, dynamic>();
+    } catch (_) {}
+    return null;
+  }
+
   final String baseUrl;
 
   Uri _u(String path, [Map<String, String>? q]) {
@@ -175,7 +204,10 @@ class BridgeApi {
     final r = await http
         .get(_u('/api/ping', {'proto': protoPrefix}))
         .timeout(const Duration(seconds: 3));
-    final j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+    final j = _decodeJson(r.bodyBytes);
+    if (j == null) {
+      throw Exception('返回的不是 JSON（对端可能不是 Phone Bridge）');
+    }
     return PingResult.fromJson(j);
   }
 
@@ -236,7 +268,7 @@ class BridgeApi {
   /// 查询服务端当前配置（保存根目录、默认分类目录）。
   Future<Map<String, dynamic>> config() async {
     final r = await http.get(_u('/api/config')).timeout(const Duration(seconds: 5));
-    return jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+    return _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
   }
 
   /// 浏览电脑上的目录（path 为空 = 列出盘符；path = "__root__" = 列出保存根目录）。
@@ -248,7 +280,8 @@ class BridgeApi {
     final r = await http
         .get(_u('/api/fs/list', q.isEmpty ? null : q))
         .timeout(const Duration(seconds: 8));
-    final j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+    final j = _decodeJson(r.bodyBytes);
+    if (j == null) throw Exception('服务端返回了无法解析的内容');
     if (j['ok'] != true) {
       throw Exception(j['error'] ?? '无法读取目录');
     }
@@ -282,10 +315,11 @@ class BridgeApi {
             body: bytes,
           )
           .timeout(const Duration(seconds: 120));
-      final j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+      final j = _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
       if (j['ok'] != true) throw Exception(j['error'] ?? '上传失败');
       onProgress?.call(1.0);
-      return UploadResult.fromJson(j['saved'] as Map<String, dynamic>);
+      return UploadResult.fromJson(
+          (j['saved'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});
     }
 
     // 大文件：分块
@@ -296,9 +330,10 @@ class BridgeApi {
           body: jsonEncode({'name': name, 'total': total, 'target': target ?? ''}),
         )
         .timeout(const Duration(seconds: 15));
-    final initJson = jsonDecode(utf8.decode(initResp.bodyBytes)) as Map<String, dynamic>;
+    final initJson = _decodeJson(initResp.bodyBytes) ?? <String, dynamic>{};
     if (initJson['ok'] != true) throw Exception(initJson['error'] ?? '初始化失败');
-    final uploadId = initJson['uploadId'] as String;
+    final uploadId = (initJson['uploadId'] ?? '').toString();
+    if (uploadId.isEmpty) throw Exception('服务端没有返回 uploadId');
 
     int offset = 0;
     final raf = await file.open(mode: FileMode.read);
@@ -314,7 +349,7 @@ class BridgeApi {
               body: chunk,
             )
             .timeout(const Duration(seconds: 120));
-        final j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+        final j = _decodeJson(r.bodyBytes) ?? <String, dynamic>{};
         if (j['ok'] != true) throw Exception(j['error'] ?? '分块上传失败');
         offset += chunk.length;
         onProgress?.call(offset / total);
@@ -330,9 +365,10 @@ class BridgeApi {
           body: jsonEncode({'uploadId': uploadId}),
         )
         .timeout(const Duration(seconds: 60));
-    final compJson = jsonDecode(utf8.decode(compResp.bodyBytes)) as Map<String, dynamic>;
+    final compJson = _decodeJson(compResp.bodyBytes) ?? <String, dynamic>{};
     if (compJson['ok'] != true) throw Exception(compJson['error'] ?? '合并失败');
-    return UploadResult.fromJson(compJson['saved'] as Map<String, dynamic>);
+    return UploadResult.fromJson(
+        (compJson['saved'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});
   }
 
   static String _basename(String p) {

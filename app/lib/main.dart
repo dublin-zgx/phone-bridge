@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
@@ -93,6 +94,7 @@ class _HomePageState extends State<HomePage> {
   double _progress = 0;
   String _progressName = '';
   final List<UploadRecord> _history = [];
+  final List<UploadRecord> _reverseHistory = []; // 从电脑收到的历史（不进本次已传）
 
   @override
   void initState() {
@@ -254,12 +256,16 @@ class _HomePageState extends State<HomePage> {
       } catch (_) {}
 
       if (!mounted) return;
+      // 老版本电脑端（协议 < 3）部分功能不可用，给个提示
+      final oldServer = p.protocol < 3;
       setState(() {
         _conn = ConnState.reachable;
         _ping = p;
         _saveRoot = root;
         _computerRules = rules;
-        _connMsg = '目的主机在线，确认是「${p.name}」。';
+        _connMsg = oldServer
+            ? '目的主机在线，确认是「${p.name}」。⚠ 电脑端版本较旧（协议 v${p.protocol}），请更新电脑端'
+            : '目的主机在线，确认是「${p.name}」。';
       });
       await _saveUrl();
       await _rememberHost(url, p.name);
@@ -362,7 +368,7 @@ class _HomePageState extends State<HomePage> {
         await File(dl.path).delete();
       } catch (_) {}
       setState(() {
-        _history.insert(
+        _reverseHistory.insert(
           0,
           UploadRecord(dl.name, dl.isImage ? '相册' : '文件', dl.size, DateTime.now()),
         );
@@ -485,6 +491,19 @@ class _HomePageState extends State<HomePage> {
               const SizedBox(height: 8),
               ..._history.map(_historyTile),
             ],
+            if (_reverseHistory.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              Text('从电脑收到', style: theme.textTheme.titleSmall),
+              const SizedBox(height: 8),
+              ..._reverseHistory.map(_historyTile),
+            ],
+            const SizedBox(height: 24),
+            Center(
+              child: Text(
+                'Phone Bridge 手机端 v1.0 · 协议 v4',
+                style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+              ),
+            ),
           ],
         ),
       ),
@@ -843,6 +862,12 @@ class _HomePageState extends State<HomePage> {
         ),
         title: Text(r.name, maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text(r.ok ? '${r.dir} · ${_fmtSize(r.size)}' : '失败：${r.error}'),
+        onTap: r.ok
+            ? () async {
+                await Clipboard.setData(ClipboardData(text: r.name));
+                _toast('已复制文件名');
+              }
+            : null,
       ),
     );
   }
