@@ -91,8 +91,16 @@ jobs:
       - name: Build iOS (no codesign)
         working-directory: app/ios_gen
         run: |
-          set -euo pipefail
-          flutter build ios --release --no-codesign
+          set +e
+          flutter build ios --release --no-codesign 2>&1 | tail -60
+          BUILD_RC=${PIPESTATUS[0]}
+          echo "flutter build rc=$BUILD_RC"
+          echo "::error::DIAG3 build_rc=$BUILD_RC"
+          echo "--- 构建后当前目录 ---"; pwd
+          echo "--- 当前目录内容 ---"; ls -la
+          echo "--- build 下的目录 ---"; find build -maxdepth 3 -type d 2>/dev/null | sed -n '1,40p'
+          echo "--- 全仓 Runner.app ---"; find "$GITHUB_WORKSPACE" -maxdepth 8 -type d -name "Runner.app" 2>/dev/null | sed -n '1,10p'
+          exit $BUILD_RC
 
       - name: Locate Runner.app and package unsigned IPA
         # 在仓库根执行，全盘找 Runner.app（不同 Flutter/Xcode 版本产物目录不同）
