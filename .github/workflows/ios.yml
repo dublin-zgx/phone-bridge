@@ -115,6 +115,11 @@ jobs:
           else
             echo "没有 ios_share，跳过 ShareExtension"
           fi
+          # App Group 地址桥（主 App 写地址 → 分享扩展读）
+          if [ -f ../ios_share/inject_appgroup_bridge.py ]; then
+            python3 ../ios_share/inject_appgroup_bridge.py "$PWD/ios" "group.com.example.phone_bridge" 2>&1 | tail -10
+            echo "::notice::appgroup bridge rc=${PIPESTATUS[0]}"
+          fi
 
       - name: Ensure CocoaPods installed
         run: |

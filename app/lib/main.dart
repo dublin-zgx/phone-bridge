@@ -641,7 +641,7 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 24),
             Center(
               child: Text(
-                'Phone Bridge 手机端 v1.0 · 协议 v4',
+                'Phone Bridge 手机端 v1.0 · 协议 v5',
                 style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
               ),
             ),
