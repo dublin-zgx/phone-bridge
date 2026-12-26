@@ -146,6 +146,10 @@ jobs:
             grep -inE "error:|fatal error|does not support|unable to|The following build commands failed|note: |warning: " /tmp/build.log | head -30 | while IFS= read -r line; do
               echo "::error::BUILDERR ${line}"
             done
+            # 依赖循环：抓 cycle trace 的上下文（能直接看到谁依赖谁）
+            grep -n -A 25 -iE "dependency cycle|cycle trace" /tmp/build.log | head -40 | while IFS= read -r line; do
+              echo "::error::CYCLETRACE ${line}"
+            done
             # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
             tail -40 /tmp/build.log | while IFS= read -r line; do
               echo "::error::BUILDTAIL ${line}"
