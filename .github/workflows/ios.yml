@@ -147,7 +147,8 @@ jobs:
               echo "::error::BUILDERR ${line}"
             done
             # 依赖循环：抓 cycle trace 的上下文（能直接看到谁依赖谁）
-            grep -n -A 25 -iE "dependency cycle|cycle trace" /tmp/build.log | head -40 | while IFS= read -r line; do
+            # 抓 cycle 之前 40 行 + 之后 60 行（完整的 cycle 主体在后面）
+            grep -n -B 40 -A 60 -iE "dependency cycle|cycle trace" /tmp/build.log | head -120 | while IFS= read -r line; do
               echo "::error::CYCLETRACE ${line}"
             done
             # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
