@@ -26,6 +26,8 @@ cp "$APP_DIR/pubspec.yaml" "$PROJECT/pubspec.yaml"
 mkdir -p "$PROJECT/lib"
 cp "$APP_DIR/lib/main.dart" "$APP_DIR/lib/api.dart" "$PROJECT/lib/"
 # 也带上单元测试
+# 先删掉 flutter create 生成的模板 widget_test.dart（它引用 MyApp，会编译失败）
+rm -f "$PROJECT/test/widget_test.dart"
 mkdir -p "$PROJECT/test" && cp "$APP_DIR"/test/*.dart "$PROJECT/test/" 2>/dev/null || true
 
 # 2) iOS: 合并 Info.plist 的键（用 PlistBuddy，不需要整份覆盖）

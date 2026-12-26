@@ -49,6 +49,8 @@ jobs:
           cp pubspec.yaml ios_gen/pubspec.yaml
           cp lib/main.dart lib/api.dart ios_gen/lib/
           # 也带上单元测试（让下一步 flutter test 能跑）
+          # 注意：flutter create 会生成一个引用 MyApp 的 test/widget_test.dart，必须删掉（我们的 app 叫 PhoneBridgeApp）
+          rm -f ios_gen/test/widget_test.dart
           mkdir -p ios_gen/test && cp test/*.dart ios_gen/test/ 2>/dev/null || true
           # 复制分享扩展（ShareExtension）源码到 ios 工程，等会儿用 ruby 注入 target
           if [ -d ios_share/ShareExtension ]; then

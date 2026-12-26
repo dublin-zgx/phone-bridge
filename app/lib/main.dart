@@ -94,6 +94,12 @@ class _HomePageState extends State<HomePage> {
   String? _discovered; // 发现到的主机地址
   List<Map<String, dynamic>> _computerRules = []; // 电脑端落盘规则（从 /api/config 拉取）
 
+  /// 证书指纹按主机存：key = bridge_fp_<url>
+  String _fpKey(String url) => 'bridge_fp_${url.trim()}';
+
+  /// filePath -> uploadId（断点续传：失败后下次续传用）
+  final Map<String, String> _resumeIds = {};
+
   bool _uploading = false;
   double _progress = 0;
   String _progressName = '';
