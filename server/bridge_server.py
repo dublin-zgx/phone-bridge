@@ -133,13 +133,15 @@ def ensure_self_signed_cert(cert_dir: Path, ips: list, name: str = "Phone Bridge
     if cert_path.exists() and key_path.exists():
         fp = cert_fingerprint(cert_path)
         if fp:
+            # 旧证书（SAN 里带具体 LAN IP）不影响运行；换网络后若报指纹变了，
+            # 在手机端「证书指纹」那一行点一下忘记指纹重连即可。
             return cert_path, key_path, fp
 
     # 用 openssl 生成自签名证书（含 SAN，覆盖本机所有 LAN IP + localhost）
     try:
-        san = ["DNS:localhost", "IP:127.0.0.1"]
-        for ip in ips or []:
-            san.append(f"IP:{ip}")
+        # SAN 只放固定名（不放具体 LAN IP）：换网络/IP 变化时证书不用换，
+        # 手机端固定的指纹也就不会失效。手机端本来就没校主机名（只校验指纹）。
+        san = ["DNS:localhost", "DNS:phone-bridge.local", "IP:127.0.0.1"]
         san_txt = ",".join(san)
         cmd = [
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",

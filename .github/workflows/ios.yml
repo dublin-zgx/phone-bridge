@@ -28,7 +28,8 @@ permissions:
 jobs:
   build-ios:
     # 关键：必须是 macOS 运行器（只有它能跑 Xcode）
-    runs-on: macos-latest
+    # macOS 运行器容量紧张：用 Intel 的 macos-15-intel（比 arm64 的 macos-latest 更容易排上）
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - name: Checkout
