@@ -142,8 +142,13 @@ jobs:
           echo "::error::DIAG3 build_rc=$BUILD_RC"
           # 失败时把最关键的报错行写进 annotation（匿名也能读到）
           if [ $BUILD_RC -ne 0 ]; then
-            grep -iE "error:|fatal error|failed|does not support|unable to|The following build commands failed" /tmp/build.log | head -12 | while IFS= read -r line; do
+            # 抓关键错误行（保留更多上下文）
+            grep -inE "error:|fatal error|does not support|unable to|The following build commands failed|note: |warning: " /tmp/build.log | head -30 | while IFS= read -r line; do
               echo "::error::BUILDERR ${line}"
+            done
+            # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
+            tail -40 /tmp/build.log | while IFS= read -r line; do
+              echo "::error::BUILDTAIL ${line}"
             done
           fi
           echo "--- 构建后当前目录 ---"; pwd
