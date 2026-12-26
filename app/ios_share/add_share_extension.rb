@@ -59,14 +59,18 @@ else
     config.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'ShareExtension/ShareExtension.entitlements'
   end
 
-  # 3) 让 Runner 依赖并嵌入这个 extension
-  runner_target.add_dependency(ext_target)
+  # 3) 让 Runner 嵌入这个 extension。
+  #   注意：**只加「拷贝到 PlugIns」这个 build phase，不用 add_dependency** ——
+  #   add_dependency 会与嵌入 phase 形成 Xcode 的循环依赖（Raw dependency cycle trace），构建直接失败。
   embed_phase = runner_target.build_phases.find { |p| p.respond_to?(:name) && p.name == 'Embed Foundation Extensions' }
   unless embed_phase
     embed_phase = runner_target.new_copy_files_build_phase('Embed Foundation Extensions')
     embed_phase.dst_subfolder_spec = '13' # PlugIns
   end
-  embed_phase.add_file_reference(ext_target.product_reference)
+  # 避免重复添加同一引用（重跑脚本时不至于加两次）
+  unless embed_phase.files_references.include?(ext_target.product_reference)
+    embed_phase.add_file_reference(ext_target.product_reference)
+  end
 
   # 4) Runner 的 entitlements 加 App Group
   ent_path = File.join(proj_dir, 'Runner', 'Runner.entitlements')
