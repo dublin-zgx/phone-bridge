@@ -163,10 +163,12 @@ jobs:
               echo "::error::BUILDERR ${line}"
             done
             # 依赖循环：抓 cycle trace 的上下文（能直接看到谁依赖谁）
-            # 依赖循环：把 cycle 段落整段抓出来（含前面的 target/node 行）
-            awk 'BEGIN{p=0} /dependency cycle|cycle trace|target:|node:|command:|build rule/{p=1; n=0} p{print NR": "$0; n++} n>120{exit}' /tmp/build.log | while IFS= read -r line; do
+            # 依赖循环：把所有含 dependency 的行 + 其上下 2 行抓出来
+            grep -n -i -B2 -A2 "dependency" /tmp/build.log | head -100 | while IFS= read -r line; do
               echo "::error::CYCLETRACE ${line}"
             done
+            # 再兜底：整份 log 的行数 + 最后 60 行（cycletrace 可能不在最后）
+            echo "::error::LOGLINES $(wc -l < /tmp/build.log)"
             # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
             tail -40 /tmp/build.log | while IFS= read -r line; do
               echo "::error::BUILDTAIL ${line}"
