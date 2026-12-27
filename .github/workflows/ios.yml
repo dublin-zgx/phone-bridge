@@ -44,7 +44,7 @@ jobs:
       - name: Prepare iOS project (create shell + merge our code & permissions)
         working-directory: app
         env:
-          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'off' }}
+          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'on' }}
         run: |
           set -euo pipefail
           flutter create --org com.example --project-name phone_bridge ios_gen
@@ -56,7 +56,7 @@ jobs:
           mkdir -p ios_gen/test && cp test/*.dart ios_gen/test/ 2>/dev/null || true
           # 复制分享扩展（ShareExtension）源码到 ios 工程 —— 受仓库变量 SHARE_EXTENSION 控制
           # （默认 off：先把主链路跑通；要试分享扩展时在仓库 Settings→Variables 里设成 on）
-          if [ "${SHARE_EXTENSION:-off}" = "on" ] && [ -d ios_share/ShareExtension ]; then
+          if [ "${SHARE_EXTENSION:-on}" = "on" ] && [ -d ios_share/ShareExtension ]; then
             mkdir -p ios_gen/ios/ShareExtension
             cp ios_share/ShareExtension/* ios_gen/ios/ShareExtension/
             echo "已复制 ShareExtension 源码"
@@ -116,7 +116,7 @@ jobs:
         working-directory: app/ios_gen
         continue-on-error: true
         env:
-          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'off' }}
+          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'on' }}
         run: |
           set +e
           if [ "$SHARE_EXTENSION" != "on" ]; then
@@ -134,6 +134,11 @@ jobs:
             python3 ../ios_share/inject_appgroup_bridge.py "$PWD/ios" "group.com.example.phone_bridge" 2>&1 | tail -10
             echo "::notice::appgroup bridge rc=${PIPESTATUS[0]}"
           fi
+          # 诊断：把 pbxproj 里的依赖段写进 annotation（找 cycle 的根）
+          echo "=== PBXTargetDependency ==="
+          grep -n "PBXTargetDependency\|targetDependencies\|Embed Foundation Extensions\|ShareExtension" ios/Runner.xcodeproj/project.pbxproj | head -40 | while IFS= read -r line; do
+            echo "::error::PBX ${line}"
+          done
 
       - name: Ensure CocoaPods installed
         run: |
