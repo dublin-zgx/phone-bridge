@@ -43,6 +43,8 @@ jobs:
 
       - name: Prepare iOS project (create shell + merge our code & permissions)
         working-directory: app
+        env:
+          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'off' }}
         run: |
           set -euo pipefail
           flutter create --org com.example --project-name phone_bridge ios_gen
@@ -52,11 +54,14 @@ jobs:
           # 注意：flutter create 会生成一个引用 MyApp 的 test/widget_test.dart，必须删掉（我们的 app 叫 PhoneBridgeApp）
           rm -f ios_gen/test/widget_test.dart
           mkdir -p ios_gen/test && cp test/*.dart ios_gen/test/ 2>/dev/null || true
-          # 复制分享扩展（ShareExtension）源码到 ios 工程，等会儿用 ruby 注入 target
-          if [ -d ios_share/ShareExtension ]; then
+          # 复制分享扩展（ShareExtension）源码到 ios 工程 —— 受仓库变量 SHARE_EXTENSION 控制
+          # （默认 off：先把主链路跑通；要试分享扩展时在仓库 Settings→Variables 里设成 on）
+          if [ "${SHARE_EXTENSION:-off}" = "on" ] && [ -d ios_share/ShareExtension ]; then
             mkdir -p ios_gen/ios/ShareExtension
             cp ios_share/ShareExtension/* ios_gen/ios/ShareExtension/
             echo "已复制 ShareExtension 源码"
+          else
+            echo "SHARE_EXTENSION=${SHARE_EXTENSION:-off}，跳过 ShareExtension"
           fi
           # 合并 iOS 权限键（不整份覆盖 Flutter 生成的 Info.plist）
           PB=/usr/libexec/PlistBuddy
@@ -110,8 +115,14 @@ jobs:
       - name: Inject ShareExtension target (xcodeproj)
         working-directory: app/ios_gen
         continue-on-error: true
+        env:
+          SHARE_EXTENSION: ${{ vars.SHARE_EXTENSION || 'off' }}
         run: |
           set +e
+          if [ "$SHARE_EXTENSION" != "on" ]; then
+            echo "SHARE_EXTENSION=$SHARE_EXTENSION，跳过分享扩展注入（默认 off）"
+            exit 0
+          fi
           if [ -f ../ios_share/add_share_extension.rb ]; then
             ruby ../ios_share/add_share_extension.rb "$PWD/ios" "group.com.example.phone_bridge" 2>&1 | tail -30
             echo "::notice::share extension injection rc=${PIPESTATUS[0]}"
@@ -147,8 +158,8 @@ jobs:
               echo "::error::BUILDERR ${line}"
             done
             # 依赖循环：抓 cycle trace 的上下文（能直接看到谁依赖谁）
-            # 抓 cycle 之前 40 行 + 之后 60 行（完整的 cycle 主体在后面）
-            grep -n -B 40 -A 60 -iE "dependency cycle|cycle trace" /tmp/build.log | head -120 | while IFS= read -r line; do
+            # 依赖循环：只抓 cycle 段落（行号 + 之后），用 awk 精确取到结束
+            awk 'BEGIN{p=0} /dependency cycle|cycle trace/{p=1} p{print NR": "$0; n++} n>80{exit}' /tmp/build.log | while IFS= read -r line; do
               echo "::error::CYCLETRACE ${line}"
             done
             # 把最后 40 行也写进注解（真没匹配到关键词时看这个）

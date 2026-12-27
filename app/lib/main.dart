@@ -167,10 +167,24 @@ class _HomePageState extends State<HomePage> {
     await _testConnection();
   }
 
+  /// 与 iOS 分享扩展共享地址：调原生注入的方法（App Group UserDefaults）。
+  /// 非 iOS / 没注入桥时静默失败，不影响主流程。
+  static const _shareChannel = MethodChannel('phone_bridge/share');
+
+  Future<void> _syncUrlToShareExtension(String url) async {
+    try {
+      await _shareChannel.invokeMethod('setBaseUrl', {'url': url});
+    } catch (_) {
+      // ignore
+    }
+  }
+
   Future<void> _saveUrl() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefsKey, _normUrl());
+    final u = _normUrl();
+    await prefs.setString(_prefsKey, u);
     await prefs.setString(_prefsTargetKey, _targetRel);
+    await _syncUrlToShareExtension(u);
   }
 
   /// 取某台主机已固定的证书指纹（没有就返回空串 = 还没固定）
