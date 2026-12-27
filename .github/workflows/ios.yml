@@ -134,6 +134,8 @@ jobs:
             python3 ../ios_share/inject_appgroup_bridge.py "$PWD/ios" "group.com.example.phone_bridge" 2>&1 | tail -10
             echo "::notice::appgroup bridge rc=${PIPESTATUS[0]}"
           fi
+          # 把 pbxproj 留一份，随 artifact 上传，便于本地分析循环依赖
+          cp ios/Runner.xcodeproj/project.pbxproj "$GITHUB_WORKSPACE/ios_gen_pbxproj.txt" 2>/dev/null || true
           # 诊断：把 pbxproj 里的依赖段写进 annotation（找 cycle 的根）
           echo "=== PBXTargetDependency ==="
           grep -n "PBXTargetDependency\|targetDependencies\|Embed Foundation Extensions\|ShareExtension" ios/Runner.xcodeproj/project.pbxproj | head -40 | while IFS= read -r line; do
@@ -158,29 +160,18 @@ jobs:
           echo "::error::DIAG3 build_rc=$BUILD_RC"
           # 失败时把最关键的报错行写进 annotation（匿名也能读到）
           if [ $BUILD_RC -ne 0 ]; then
-            # 抓关键错误行（保留更多上下文）
-            grep -inE "error:|fatal error|does not support|unable to|The following build commands failed|note: |warning: " /tmp/build.log | head -30 | while IFS= read -r line; do
-              echo "::error::BUILDERR ${line}"
-            done
-            # 依赖循环：抓 cycle trace 的上下文（能直接看到谁依赖谁）
-            # 依赖循环：把所有含 dependency 的行 + 其上下 2 行抓出来
-            grep -n -i -B2 -A2 "dependency" /tmp/build.log | head -100 | while IFS= read -r line; do
-              echo "::error::CYCLETRACE ${line}"
-            done
-            # 再兜底：整份 log 逐行打出来（这次 build.log 只有 ~60 行）
-            echo "::error::LOGLINES $(wc -l < /tmp/build.log)"
-            cat -n /tmp/build.log | head -80 | while IFS= read -r line; do
-              echo "::error::LOGCAT ${line}"
-            done
-            # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
-            tail -40 /tmp/build.log | while IFS= read -r line; do
-              echo "::error::BUILDTAIL ${line}"
+            # 把整份 log 压成一个注解（每行一个注解会被 GitHub 截断；合并成 1 条 64KB 以内）
+            echo "::error::BUILDLOG_BEGIN"
+            while IFS= read -r line; do
+              echo "::error::L|${line}"
+            done < /tmp/build.log
+            echo "::error::BUILDLOG_END lines=$(wc -l < /tmp/build.log)"
+            # 用 -v 重跑一次，拿 xcodebuild 的依赖循环细节（谁依赖谁）
+            flutter build ios --release --no-codesign -v > /tmp/buildv.log 2>&1 || true
+            grep -n -iE "cycle|target .* depends|dependency" /tmp/buildv.log | head -60 | sed 's/^/V|/' | while IFS= read -r line; do
+              echo "::error::VLOG ${line}"
             done
           fi
-          echo "--- 构建后当前目录 ---"; pwd
-          echo "--- 当前目录内容 ---"; ls -la
-          echo "--- build 下的目录 ---"; find build -maxdepth 3 -type d 2>/dev/null | sed -n '1,40p'
-          echo "--- 全仓 Runner.app ---"; find "$GITHUB_WORKSPACE" -maxdepth 8 -type d -name "Runner.app" 2>/dev/null | sed -n '1,10p'
           exit $BUILD_RC
 
       - name: Locate Runner.app and package unsigned IPA
@@ -215,6 +206,7 @@ jobs:
           path: |
             app/ios_gen/build/ios/app-unsigned.ipa
             app/ios_gen/build/ios/debug.txt
+            ios_gen_pbxproj.txt
           retention-days: 30
           if-no-files-found: warn
 
