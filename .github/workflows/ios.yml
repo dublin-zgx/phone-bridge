@@ -167,8 +167,11 @@ jobs:
             grep -n -i -B2 -A2 "dependency" /tmp/build.log | head -100 | while IFS= read -r line; do
               echo "::error::CYCLETRACE ${line}"
             done
-            # 再兜底：整份 log 的行数 + 最后 60 行（cycletrace 可能不在最后）
+            # 再兜底：整份 log 逐行打出来（这次 build.log 只有 ~60 行）
             echo "::error::LOGLINES $(wc -l < /tmp/build.log)"
+            cat -n /tmp/build.log | head -80 | while IFS= read -r line; do
+              echo "::error::LOGCAT ${line}"
+            done
             # 把最后 40 行也写进注解（真没匹配到关键词时看这个）
             tail -40 /tmp/build.log | while IFS= read -r line; do
               echo "::error::BUILDTAIL ${line}"
