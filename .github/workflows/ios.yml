@@ -136,13 +136,14 @@ jobs:
           fi
           # 把 pbxproj 留一份，随 artifact 上传，便于本地分析循环依赖
           cp ios/Runner.xcodeproj/project.pbxproj "$GITHUB_WORKSPACE/ios_gen_pbxproj.txt" 2>/dev/null || true
-          # 打印 target 之间的依赖关系（找 cycle 的双方）
+          # 打印 target 之间的依赖关系（找 cycle 的双方）+ build phases 列表
           ruby -e '
             require "xcodeproj"
             p = Xcodeproj::Project.open("ios/Runner.xcodeproj")
             p.targets.each do |t|
               deps = (t.dependencies || []).map { |d| d.target ? d.target.name : "?" }.join(",")
-              puts "TARGET #{t.name} | type=#{t.product_type} | deps=[#{deps}]"
+              phases = (t.build_phases || []).map { |ph| ph.respond_to?(:name) ? ph.name : ph.isa }.join(",")
+              puts "TARGET #{t.name} | type=#{t.product_type} | deps=[#{deps}] | phases=[#{phases}]"
             end
           ' 2>&1 | while IFS= read -r line; do echo "::error::DEPS ${line}"; done
           # 诊断：把 pbxproj 里的依赖段写进 annotation（找 cycle 的根）
