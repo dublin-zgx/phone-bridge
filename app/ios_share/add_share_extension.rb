@@ -10,8 +10,10 @@
 # 做的事：
 #   1) 给 Runner（主 App）加 App Group capability（entitlements）
 #   2) 新建 ShareExtension target（app-extension），加入 swift 源文件 + Info.plist
-#   3) 让它依赖 Runner 的嵌入（Embed Foundation Extension）
-#   4) 把 ShareExtension 的 bundle id 设成 <主bundle>.ShareExtension
+#   3) Runner 依赖 ShareExtension（先构建扩展）+ Embed Foundation Extension（拷进 PlugIns）
+#   4) 修复 Xcode 15 的 "Raw dependency cycle trace"（flutter/flutter#135056）：
+#      A) 清空 "Thin Binary" Run Script 的 inputPaths（切断对 Info.plist 的依赖边）
+#      B) 把 "Embed Foundation Extensions" 移到所有 Run Script 之前
 
 require 'xcodeproj'
 
@@ -33,10 +35,8 @@ ext_bundle_id = "#{main_bundle_id}.ShareExtension"
 puts "主 App bundle: #{main_bundle_id}"
 puts "扩展 bundle:  #{ext_bundle_id}"
 
-# 已存在就不重复加
-if project.targets.any? { |t| t.name == 'ShareExtension' }
-  puts 'ShareExtension target 已存在，跳过创建'
-else
+# ---- 已存在就不重复创建 target（幂等） ----
+unless project.targets.any? { |t| t.name == 'ShareExtension' }
   # 1) 新建 target
   ext_target = project.new_target(:app_extension, 'ShareExtension', :ios, '14.0')
 
@@ -45,7 +45,6 @@ else
   swift_file = group.new_reference('ShareViewController.swift')
   info_plist = group.new_reference('Info.plist')
   ext_target.add_file_references([swift_file])
-  # Info.plist 不加入编译，但要让 target 知道路径
   ext_target.build_configurations.each do |config|
     config.build_settings['INFOPLIST_FILE'] = 'ShareExtension/Info.plist'
     config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = ext_bundle_id
@@ -59,20 +58,21 @@ else
     config.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'ShareExtension/ShareExtension.entitlements'
   end
 
-  # 3) 让 Runner 嵌入这个 extension。
-  #   注意：**只加「拷贝到 PlugIns」这个 build phase，不用 add_dependency** ——
-  #   add_dependency 会与嵌入 phase 形成 Xcode 的循环依赖（Raw dependency cycle trace），构建直接失败。
+  # 3) Runner 依赖 ShareExtension（保证先构建扩展，再嵌入）。
+  #    注意：这是标准的单向依赖（Runner→扩展），不是循环来源；之前误判删掉了它。
+  runner_target.add_dependency(ext_target)
+
+  # 4) Embed Foundation Extensions：把 .appex 拷进 Runner.app/PlugIns
   embed_phase = runner_target.build_phases.find { |p| p.respond_to?(:name) && p.name == 'Embed Foundation Extensions' }
   unless embed_phase
     embed_phase = runner_target.new_copy_files_build_phase('Embed Foundation Extensions')
     embed_phase.dst_subfolder_spec = '13' # PlugIns
   end
-  # 避免重复添加同一引用（重跑脚本时不至于加两次）
   unless embed_phase.files_references.include?(ext_target.product_reference)
     embed_phase.add_file_reference(ext_target.product_reference)
   end
 
-  # 4) Runner 的 entitlements 加 App Group
+  # 5) Runner 的 entitlements 加 App Group
   ent_path = File.join(proj_dir, 'Runner', 'Runner.entitlements')
   unless File.exist?(ent_path)
     File.write(ent_path, <<~PLIST)
@@ -94,22 +94,44 @@ else
     config.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'Runner/Runner.entitlements'
   end
 
-  project.save
   puts '已创建 ShareExtension target 并注入 Runner'
 end
 
-# 5) 扩展的 entitlements 文件（内容固定，先写好）
-ext_ent = File.join(proj_dir, 'ShareExtension', 'ShareExtension.entitlements')
-File.write(ext_ent, <<~PLIST)
-  <?xml version="1.0" encoding="UTF-8"?>
-  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-  <plist version="1.0">
-  <dict>
-    <key>com.apple.security.application-groups</key>
-    <array>
-      <string>#{app_group}</string>
-    </array>
-  </dict>
-  </plist>
-PLIST
+# ============================================================================
+# 关键修复：Xcode 15 的 "Cycle inside Runner" / "Raw dependency cycle trace"
+# 根因（flutter/flutter#135056）：Embed Foundation Extensions 排在 "Thin Binary"
+# （Run Script）之后，而 Thin Binary 的 inputPaths 声明了对 Info.plist 的依赖，
+# 二者与 ExtractAppIntentsMetadata 一起形成环。官方两种 workaround 都做，双保险。
+# ============================================================================
+
+# 修复 A：清空 "Thin Binary" Run Script 的 input/output paths，切断 Info.plist 依赖边。
+runner_target.build_phases.each do |ph|
+  next unless ph.is_a?(Xcodeproj::Project::Object::PBXShellScriptBuildPhase)
+
+  name = ph.respond_to?(:name) ? ph.name.to_s : ''
+  script = ph.respond_to?(:shell_script) ? ph.shell_script.to_s : ''
+  is_thin = name == 'Thin Binary' || (script.include?('xcode_backend.sh') && script.include?('thin'))
+
+  next unless is_thin
+
+  ph.input_paths = []
+  ph.output_paths = []
+  puts "已清空 Thin Binary 的 input/output paths（切断 Info.plist 依赖边）"
+end
+
+# 修复 B：把 "Embed Foundation Extensions" 移到所有 Run Script 之前。
+embed_phase = runner_target.build_phases.find { |p| p.respond_to?(:name) && p.name == 'Embed Foundation Extensions' }
+if embed_phase
+  phases = runner_target.build_phases
+  phases.delete(embed_phase)
+  idx = phases.index { |p| p.is_a?(Xcodeproj::Project::Object::PBXShellScriptBuildPhase) }
+  if idx
+    phases.insert(idx, embed_phase)
+  else
+    phases.unshift(embed_phase)
+  end
+  puts '已把 Embed Foundation Extensions 移到所有 Run Script 之前'
+end
+
+project.save
 puts 'done'

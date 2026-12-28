@@ -17,6 +17,21 @@ import UIKit
 import UniformTypeIdentifiers
 import MobileCoreServices
 
+// 电脑端用自签名 HTTPS 证书，默认 URLSession 会拒绝 TLS 握手；
+// 这里信任服务器证书（仅用于本局域网自用工具），让分享扩展能连上电脑。
+final class SelfSignedTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
 class ShareViewController: UIViewController {
 
     // 与主 App 共享的设置键（App Group）。主 App 用 shared_preferences 存 "flutter.bridge_base_url"。
@@ -24,6 +39,7 @@ class ShareViewController: UIViewController {
     private let urlKey = "flutter.bridge_base_url"
 
     private let statusLabel = UILabel()
+    private let trustDelegate = SelfSignedTrustDelegate()
     private var sent = 0
     private var failed = 0
     private var total = 0
@@ -147,7 +163,7 @@ class ShareViewController: UIViewController {
         req.setValue(encoded, forHTTPHeaderField: "X-Pb-Meta")
         req.httpBody = data
 
-        let session = URLSession(configuration: .ephemeral)
+        let session = URLSession(configuration: .ephemeral, delegate: trustDelegate, delegateQueue: nil)
         session.dataTask(with: req) { [weak self] _, resp, err in
             if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 self?.sent += 1
