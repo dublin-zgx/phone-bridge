@@ -7,7 +7,8 @@
 //  地址获取（不依赖 App Group，免费签名也能用）：
 //   1) App Group 共享设置（付费账号/正确 entitlement 时自动生效）
 //   2) 扩展自己沙盒里缓存的地址（填一次后长期记住）
-//   3) 都没有 → 弹输入框填一次
+//   3) UDP 自动发现：广播一问、电脑端应答，自动连上（与主 App 同一协议，无需手填）
+//   4) 都没有 → 弹输入框填一次
 //   取到地址后先用 URLSession 验证 /api/ping，通了才发；不通则让用户改地址。
 //
 //  说明：Share Extension 与被分享内容同在一个沙盒里，不能直接跑 Flutter 界面，
@@ -17,6 +18,7 @@
 import UIKit
 import UniformTypeIdentifiers
 import MobileCoreServices
+import Darwin
 
 // 电脑端用自签名 HTTPS 证书，默认 URLSession 会拒绝 TLS 握手；
 // 这里信任服务器证书（仅用于本局域网自用工具），让分享扩展能连上电脑。
@@ -39,6 +41,8 @@ class ShareViewController: UIViewController {
     private let urlKey = "flutter.bridge_base_url"
     // 扩展自己沙盒里的地址缓存（不依赖 App Group）
     private let localUrlKey = "pb_share_base_url"
+    private let discoverMagic = "PHONE-BRIDGE-DISCOVER-V1"
+    private let discoverPort: UInt16 = 8766
 
     private let statusLabel = UILabel()
     private let trustDelegate = SelfSignedTrustDelegate()
@@ -90,6 +94,74 @@ class ShareViewController: UIViewController {
 
     private func saveBaseURL(_ u: String) {
         UserDefaults.standard.set(u, forKey: localUrlKey)
+    }
+
+    /// UDP 广播自动发现：往 255.255.255.255 发一问，电脑端(8766)应答后返回其地址。
+    /// 与主 App api.dart 的 discover() 协议一致；用「实际应答源地址」拼 URL，
+    /// 电脑连手机热点、IP 变了也能自动连上，无需手填。
+    private func discoverHost() -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 1, tv_usec: 200000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        // 绑定本机任意端口；sin_addr 用 0 即 INADDR_ANY（htonl(0)==0，避开 htonl 宏）
+        var local = sockaddr_in()
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = in_port_t(0).bigEndian
+        local.sin_addr.s_addr = 0
+        let bound = withUnsafePointer(to: &local) { p -> Int32 in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { q in
+                bind(fd, q, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return nil }
+
+        // 往全网广播地址发探测包（255.255.255.255 即大端 0xFFFFFFFF）
+        var dest = sockaddr_in()
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_port = in_port_t(discoverPort).bigEndian
+        dest.sin_addr.s_addr = 0xFFFFFFFF
+        let payload = Array(discoverMagic.utf8)
+        _ = withUnsafePointer(to: &dest) { p -> Int in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { q in
+                sendto(fd, payload, payload.count, 0, q, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        // 收电脑端应答
+        var buf = [UInt8](repeating: 0, count: 4096)
+        var from = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &from) { p -> Int in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { q in
+                recvfrom(fd, &buf, buf.count, 0, q, &fromLen)
+            }
+        }
+        guard n > 0 else { return nil }
+
+        let data = Data(buf.prefix(n))
+        guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (j["magic"] as? String) == discoverMagic else { return nil }
+
+        // 用「实际收到应答的源地址」拼 URL
+        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var sinAddr = from.sin_addr
+        let ip: String = ipBuf.withUnsafeMutableBufferPointer { bp -> String in
+            guard let base = bp.baseAddress else { return "" }
+            return withUnsafePointer(to: &sinAddr) { ap -> String in
+                guard inet_ntop(AF_INET, ap, base, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
+                return String(cString: base)
+            }
+        }
+        guard !ip.isEmpty else { return nil }
+        let port = (j["port"] as? Int) ?? 8765
+        let https = (j["https"] as? Bool) ?? true
+        return "\(https ? "https" : "http")://\(ip):\(port)"
     }
 
     /// 用已有的 URLSession 验证电脑是否可达，通了才发送
@@ -157,10 +229,29 @@ class ShareViewController: UIViewController {
 
     // MARK: - 主流程
     private func start() {
-        guard let base = cachedBaseURL() else {
-            askForAddress()
+        // 1) 先用缓存过的地址（App Group 或扩展沙盒）
+        if let base = cachedBaseURL() {
+            verifyAndProceed(base)
             return
         }
+        // 2) 没缓存 → 后台 UDP 自动发现（不阻塞 UI）
+        statusLabel.text = "正在自动查找电脑…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            if let u = self.discoverHost() {
+                self.saveBaseURL(u)
+                DispatchQueue.main.async {
+                    self.statusLabel.text = "已自动找到电脑，正在连接…"
+                    self.verifyAndProceed(u)
+                }
+            } else {
+                // 3) 发现不到 → 手填一次
+                DispatchQueue.main.async { self.askForAddress() }
+            }
+        }
+    }
+
+    private func verifyAndProceed(_ base: String) {
         statusLabel.text = "正在连接电脑…"
         verify(base) { [weak self] ok in
             DispatchQueue.main.async {
