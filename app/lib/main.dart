@@ -18,6 +18,7 @@ void main() {
 const _prefsKey = 'bridge_base_url';
 const _prefsTargetKey = 'bridge_target';
 const _prefsHostsKey = 'bridge_hosts';
+const _prefsStarredKey = 'bridge_starred';
 
 /// 常用发送主机（地址 + 显示名 + 上次使用时间）
 class SavedHost {
@@ -33,6 +34,25 @@ class SavedHost {
         url: (j['url'] ?? '').toString(),
         name: (j['name'] ?? '').toString(),
         lastUsed: j['lastUsed'] is int ? j['lastUsed'] : 0,
+      );
+}
+
+/// 星标文件（本地收藏的传输记录，跨会话保留）
+class StarredFile {
+  final String name;
+  final String dir;
+  final int size;
+  final String? path;
+
+  StarredFile({required this.name, required this.dir, required this.size, this.path});
+
+  Map<String, dynamic> toJson() => {'name': name, 'dir': dir, 'size': size, 'path': path};
+
+  factory StarredFile.fromJson(Map<String, dynamic> j) => StarredFile(
+        name: (j['name'] ?? '').toString(),
+        dir: (j['dir'] ?? '').toString(),
+        size: j['size'] is int ? j['size'] : 0,
+        path: j['path']?.toString(),
       );
 }
 
@@ -106,6 +126,13 @@ class _HomePageState extends State<HomePage> {
   final List<UploadRecord> _history = [];
   final List<UploadRecord> _reverseHistory = []; // 从电脑收到的历史（不进本次已传）
 
+  // ---------- 三栏导航 ----------
+  int _tabIndex = 0; // 0 连接 / 1 内容 / 2 我的
+  SavedHost? _detailHost; // null=主机列表页；非 null=该主机的详情页
+  int _contentSubIndex = 0; // 0 中转文件 / 1 星标文件
+  bool _showSettings = false;
+  final List<StarredFile> _starred = [];
+
   @override
   void initState() {
     super.initState();
@@ -129,6 +156,15 @@ class _HomePageState extends State<HomePage> {
       } catch (_) {}
     }
 
+    // 载入星标文件
+    final starRaw = prefs.getString(_prefsStarredKey);
+    if (starRaw != null && starRaw.isNotEmpty) {
+      try {
+        final sl = jsonDecode(starRaw) as List;
+        _starred.addAll(sl.map((e) => StarredFile.fromJson(e as Map<String, dynamic>)));
+      } catch (_) {}
+    }
+
     final saved = prefs.getString(_prefsKey);
     if (saved != null && saved.isNotEmpty) {
       _urlCtrl.text = saved;
@@ -137,6 +173,8 @@ class _HomePageState extends State<HomePage> {
       // 有常用主机就直接用最近用的那台自动测
       _urlCtrl.text = _hosts.first.url;
       _testConnection();
+    } else if (mounted) {
+      setState(() {});
     }
   }
 
@@ -629,6 +667,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final inDetail = _tabIndex == 0 && _detailHost != null;
     return Scaffold(
       backgroundColor: cs.surface,
       appBar: AppBar(
@@ -636,38 +675,65 @@ class _HomePageState extends State<HomePage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        titleSpacing: 16,
-        title: Row(
-          children: [
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: cs.primaryContainer,
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Icon(Icons.swap_horiz_rounded, color: cs.onPrimaryContainer, size: 20),
-            ),
-            const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Phone Bridge',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.3,
+        titleSpacing: inDetail ? 0 : 16,
+        leading: inDetail
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: () => setState(() => _detailHost = null),
+              )
+            : null,
+        title: inDetail
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _detailHost!.name,
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-                Text(
-                  '局域网直连 · 不经云端',
-                  style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-              ],
-            ),
-          ],
-        ),
+                  Text(
+                    _detailHost!.url,
+                    style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              )
+            : Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer,
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(Icons.swap_horiz_rounded, color: cs.onPrimaryContainer, size: 20),
+                  ),
+                  const SizedBox(width: 10),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _tabIndex == 0 ? 'Phone Bridge' : (_tabIndex == 1 ? '内容' : '我的'),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                      Text(
+                        _tabIndex == 0
+                            ? '局域网直连 · 不经云端'
+                            : (_tabIndex == 1 ? '中转文件与收藏' : '设备信息与设置'),
+                        style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 16),
@@ -676,55 +742,41 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        child: IndexedStack(
+          index: _tabIndex,
           children: [
-            _connectionCard(theme),
-            const SizedBox(height: 22),
-            if (_conn == ConnState.reachable) ...[
-              _sectionHeader(theme, '传输', '文件自动按类型归类', Icons.swap_vert_rounded),
-              const SizedBox(height: 10),
-              if (_uploading) _progressCard(theme) else _actionGrid(theme),
-              const SizedBox(height: 22),
-              _targetCard(theme),
-            ] else
-              _lockedHint(theme),
-            const SizedBox(height: 22),
-            if (_history.isNotEmpty || _reverseHistory.isNotEmpty) ...[
-              _sectionHeader(theme, '记录', '本次会话的传输结果', Icons.history_rounded),
-              const SizedBox(height: 10),
-              ..._history.map(_historyTile),
-              if (_reverseHistory.isNotEmpty) ...[
-                Padding(
-                  padding: const EdgeInsets.only(left: 2, top: 6, bottom: 6),
-                  child: Text(
-                    '从电脑收到',
-                    style: theme.textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ),
-                ..._reverseHistory.map(_historyTile),
-              ],
-            ],
-            const SizedBox(height: 26),
-            Center(
-              child: Column(
-                children: [
-                  Icon(Icons.lock_outline_rounded, size: 14, color: cs.onSurfaceVariant),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Phone Bridge v1.0 · 协议 v5',
-                    style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
+            _connectTab(theme),
+            _contentTab(theme),
+            _mineTab(theme),
           ],
         ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.computer_outlined),
+            selectedIcon: Icon(Icons.computer_rounded),
+            label: '连接',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.folder_outlined),
+            selectedIcon: Icon(Icons.folder_rounded),
+            label: '内容',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.person_outline_rounded),
+            selectedIcon: Icon(Icons.person_rounded),
+            label: '我的',
+          ),
+        ],
       ),
     );
   }
 
-  /// 统一的卡片容器：细边框 + 大圆角，避免一堆灰色方块
+  // ================= 通用组件 =================
+
   Widget _panel(ThemeData theme, {required Widget child, EdgeInsets? padding}) {
     final cs = theme.colorScheme;
     return Container(
@@ -745,10 +797,7 @@ class _HomePageState extends State<HomePage> {
       children: [
         Icon(icon, size: 17, color: cs.primary),
         const SizedBox(width: 8),
-        Text(
-          title,
-          style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-        ),
+        Text(title, style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
@@ -762,7 +811,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 顶栏右上角的状态胶囊
   Widget _statusPill(ThemeData theme) {
     final cs = theme.colorScheme;
     final Color bg;
@@ -808,16 +856,217 @@ class _HomePageState extends State<HomePage> {
         children: [
           Icon(icon, size: 14, color: fg),
           const SizedBox(width: 5),
+          Text(label,
+              style: theme.textTheme.labelSmall?.copyWith(color: fg, fontWeight: FontWeight.w600)),
+        ],
+      ),
+    );
+  }
+
+  Widget _emptyState(ThemeData theme, IconData icon, String title, String desc) {
+    final cs = theme.colorScheme;
+    return _panel(
+      theme,
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 28),
+      child: Column(
+        children: [
+          Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(17),
+            ),
+            child: Icon(icon, color: cs.onSurfaceVariant, size: 26),
+          ),
+          const SizedBox(height: 14),
+          Text(title, style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
           Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(color: fg, fontWeight: FontWeight.w600),
+            desc,
+            style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            textAlign: TextAlign.center,
           ),
         ],
       ),
     );
   }
 
-  Widget _connectionCard(ThemeData theme) {
+  // ================= 第一栏：连接 =================
+
+  Widget _connectTab(ThemeData theme) {
+    if (_detailHost != null) return _hostDetailPage(theme, _detailHost!);
+    return _hostListPage(theme);
+  }
+
+  Widget _hostListPage(ThemeData theme) {
+    final cs = theme.colorScheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        _sectionHeader(theme, '我的电脑', '选一台进入传输详情', Icons.dns_rounded),
+        const SizedBox(height: 10),
+        if (_hosts.isEmpty)
+          _emptyState(
+            theme,
+            Icons.computer_outlined,
+            '还没有主机',
+            '点下面「自动发现」在同一 Wi-Fi 里找电脑，\n或「添加新主机」手填一次地址。',
+          )
+        else
+          ..._hosts.map((h) => _hostTile(h, theme)),
+        const SizedBox(height: 18),
+        _sectionHeader(theme, '添加主机', '发现或手填', Icons.add_link_rounded),
+        const SizedBox(height: 10),
+        _panel(
+          theme,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_addrExpanded)
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _urlCtrl,
+                        decoration: InputDecoration(
+                          labelText: '电脑地址',
+                          hintText: 'https://192.168.1.x:8765',
+                          isDense: true,
+                          filled: true,
+                          fillColor: cs.surfaceContainerHigh,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide(color: cs.outlineVariant),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide(color: cs.outlineVariant),
+                          ),
+                        ),
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed: _conn == ConnState.testing ? null : _testConnection,
+                      icon: _conn == ConnState.testing
+                          ? const SizedBox(
+                              width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.link_rounded, size: 18),
+                      label: const Text('测试'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () => setState(() => _addrExpanded = true),
+                      icon: const Icon(Icons.add_link_rounded, size: 18),
+                      label: const Text('添加新主机'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _discovering ? null : _discover,
+                      icon: _discovering
+                          ? const SizedBox(
+                              width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.travel_explore_rounded, size: 18),
+                      label: const Text('自动发现'),
+                    ),
+                  ],
+                ),
+              if (_connMsg != null) ...[
+                const SizedBox(height: 10),
+                Text(_connMsg!, style: theme.textTheme.bodySmall?.copyWith(color: cs.error)),
+              ],
+              const SizedBox(height: 10),
+              Text(
+                '电脑端要先打开「启动桌面应用.bat」，手机和电脑在同一个 Wi-Fi / 热点下。',
+                style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _openHostDetail(SavedHost h) async {
+    setState(() => _detailHost = h);
+    await _useHost(h);
+  }
+
+  Widget _hostDetailPage(ThemeData theme, SavedHost h) {
+    final cs = theme.colorScheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        _statusCard(theme),
+        const SizedBox(height: 20),
+        if (_conn == ConnState.reachable) ...[
+          _sectionHeader(theme, '传输', '文件自动按类型归类', Icons.swap_vert_rounded),
+          const SizedBox(height: 10),
+          if (_uploading) _progressCard(theme) else _actionGrid(theme),
+          const SizedBox(height: 20),
+          _targetCard(theme),
+        ] else
+          _emptyState(
+            theme,
+            Icons.lock_outline_rounded,
+            '先连上这台电脑',
+            '确认电脑端服务已启动、网络可达后，\n点右上角状态重新测试。',
+          ),
+        const SizedBox(height: 20),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _testConnection,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('重新测试'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  setState(() => _detailHost = null);
+                  _removeHost(h);
+                },
+                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                label: const Text('移除主机'),
+              ),
+            ),
+          ],
+        ),
+        if (_history.isNotEmpty || _reverseHistory.isNotEmpty) ...[
+          const SizedBox(height: 22),
+          _sectionHeader(theme, '本次记录', '本次会话的传输结果', Icons.history_rounded),
+          const SizedBox(height: 10),
+          ..._history.map((r) => _historyTile(r, showStar: true)),
+          if (_reverseHistory.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.only(left: 2, top: 6, bottom: 6),
+              child: Text('从电脑收到',
+                  style: theme.textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+            ),
+            ..._reverseHistory.map((r) => _historyTile(r, showStar: true)),
+          ],
+        ],
+        const SizedBox(height: 24),
+      ],
+    );
+  }
+
+  Widget _statusCard(ThemeData theme) {
     final cs = theme.colorScheme;
     final statusColor = switch (_conn) {
       ConnState.reachable => cs.primary,
@@ -840,7 +1089,6 @@ class _HomePageState extends State<HomePage> {
       ConnState.testing => Icons.sync_rounded,
       _ => Icons.wifi_find_rounded,
     };
-
     return _panel(
       theme,
       child: Column(
@@ -862,13 +1110,9 @@ class _HomePageState extends State<HomePage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      label,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: statusColor,
-                      ),
-                    ),
+                    Text(label,
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700, color: statusColor)),
                     const SizedBox(height: 2),
                     Text(
                       _ping == null ? '连接一台电脑后即可传输' : (_ping!.hostname.isEmpty ? '已连通' : _ping!.hostname),
@@ -881,82 +1125,6 @@ class _HomePageState extends State<HomePage> {
               ),
             ],
           ),
-          if (_hosts.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            Text(
-              '常用发送主机',
-              style: theme.textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            const SizedBox(height: 8),
-            ..._hosts.map((h) => _hostTile(h, theme)),
-          ],
-          const SizedBox(height: 12),
-          if (_addrExpanded)
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _urlCtrl,
-                    decoration: InputDecoration(
-                      labelText: '电脑地址',
-                      hintText: 'https://192.168.1.x:8765',
-                      isDense: true,
-                      filled: true,
-                      fillColor: cs.surfaceContainerHigh,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: cs.outlineVariant),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: cs.outlineVariant),
-                      ),
-                    ),
-                    keyboardType: TextInputType.url,
-                    autocorrect: false,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: _conn == ConnState.testing ? null : _testConnection,
-                  icon: _conn == ConnState.testing
-                      ? const SizedBox(
-                          width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.link_rounded, size: 18),
-                  label: const Text('测试'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                ),
-              ],
-            )
-          else
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: () => setState(() => _addrExpanded = true),
-                  icon: const Icon(Icons.add_link_rounded, size: 18),
-                  label: const Text('添加新主机'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: _discovering ? null : _discover,
-                  icon: _discovering
-                      ? const SizedBox(
-                          width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.travel_explore_rounded, size: 18),
-                  label: const Text('自动发现'),
-                ),
-                if (_hosts.isNotEmpty && _conn == ConnState.reachable)
-                  IconButton.filledTonal(
-                    tooltip: '重新测试',
-                    onPressed: _testConnection,
-                    icon: const Icon(Icons.refresh_rounded, size: 18),
-                  ),
-              ],
-            ),
           if (_connMsg != null) ...[
             const SizedBox(height: 10),
             Text(_connMsg!, style: theme.textTheme.bodySmall?.copyWith(color: statusColor)),
@@ -965,19 +1133,11 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 14),
             _detailsBlock(theme),
           ],
-          if (_ping == null && _hosts.isEmpty && !_addrExpanded) ...[
-            const SizedBox(height: 12),
-            Text(
-              '还没添加过主机。点「自动发现」找电脑（手机开热点、电脑连热点时最省事），或者点「添加新主机」手填一次地址。',
-              style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ],
         ],
       ),
     );
   }
 
-  /// 连接详情：内嵌浅底分组，不再是一屏散落的灰字
   Widget _detailsBlock(ThemeData theme) {
     final cs = theme.colorScheme;
     final p = _ping!;
@@ -1010,56 +1170,49 @@ class _HomePageState extends State<HomePage> {
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
-        color: active ? cs.primaryContainer : cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(14),
+        color: active ? cs.primaryContainer : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: active ? cs.primary : cs.outlineVariant),
       ),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: _conn == ConnState.testing ? null : () => _useHost(h),
+          borderRadius: BorderRadius.circular(16),
+          onTap: _conn == ConnState.testing ? null : () => _openHostDetail(h),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
             child: Row(
               children: [
-                Icon(
-                  active ? Icons.computer_rounded : Icons.computer_outlined,
-                  color: active ? cs.onPrimaryContainer : cs.primary,
-                  size: 20,
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: active ? cs.primary : cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(Icons.computer_rounded,
+                      color: active ? cs.onPrimary : cs.primary, size: 20),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        h.name,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                          color: active ? cs.onPrimaryContainer : cs.onSurface,
-                        ),
-                      ),
-                      Text(
-                        h.url,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: active ? cs.onPrimaryContainer : cs.onSurfaceVariant,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                      Text(h.name,
+                          style: theme.textTheme.bodyMedium
+                              ?.copyWith(fontWeight: FontWeight.w600, color: active ? cs.onPrimaryContainer : cs.onSurface)),
+                      const SizedBox(height: 2),
+                      Text(h.url,
+                          style: theme.textTheme.labelSmall
+                              ?.copyWith(color: active ? cs.onPrimaryContainer : cs.onSurfaceVariant),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
                     ],
                   ),
                 ),
-                if (active)
-                  Icon(Icons.check_circle_rounded, color: cs.onPrimaryContainer, size: 18)
-                else
-                  IconButton(
-                    tooltip: '删除这台',
-                    icon: const Icon(Icons.delete_outline_rounded, size: 18),
-                    onPressed: () => _removeHost(h),
-                  ),
+                Icon(Icons.chevron_right_rounded,
+                    size: 20, color: active ? cs.onPrimaryContainer : cs.onSurfaceVariant),
               ],
             ),
           ),
@@ -1076,51 +1229,43 @@ class _HomePageState extends State<HomePage> {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           SizedBox(
-            width: 76,
-            child: Text(k, style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
-          ),
+              width: 76,
+              child: Text(k, style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant))),
           Expanded(
-            child: Text(
-              v.isEmpty ? '-' : v,
-              style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w500),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            child: Text(v.isEmpty ? '-' : v,
+                style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w500),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis),
           ),
           if (onTap != null) Icon(Icons.chevron_right_rounded, size: 15, color: cs.onSurfaceVariant),
         ],
       ),
     );
-    return onTap == null
-        ? row
-        : InkWell(onTap: onTap, borderRadius: BorderRadius.circular(8), child: row);
+    return onTap == null ? row : InkWell(onTap: onTap, borderRadius: BorderRadius.circular(8), child: row);
   }
 
-  /// 2×2 动作网格：四个入口视觉一致
+  // ================= 传输动作 =================
+
   Widget _actionGrid(ThemeData theme) {
     return Column(
       children: [
         Row(
           children: [
             Expanded(
-              child: _actionTile(
-                theme,
-                icon: Icons.photo_library_rounded,
-                title: '选图片',
-                subtitle: '相册多选',
-                primary: true,
-                onTap: _pickImages,
-              ),
+              child: _actionTile(theme,
+                  icon: Icons.photo_library_rounded,
+                  title: '选图片',
+                  subtitle: '相册多选',
+                  primary: true,
+                  onTap: _pickImages),
             ),
             const SizedBox(width: 12),
             Expanded(
-              child: _actionTile(
-                theme,
-                icon: Icons.insert_drive_file_rounded,
-                title: '选文件',
-                subtitle: '任意类型',
-                onTap: _pickFiles,
-              ),
+              child: _actionTile(theme,
+                  icon: Icons.insert_drive_file_rounded,
+                  title: '选文件',
+                  subtitle: '任意类型',
+                  onTap: _pickFiles),
             ),
           ],
         ),
@@ -1128,23 +1273,19 @@ class _HomePageState extends State<HomePage> {
         Row(
           children: [
             Expanded(
-              child: _actionTile(
-                theme,
-                icon: Icons.folder_copy_rounded,
-                title: '传文件夹',
-                subtitle: '保留目录结构',
-                onTap: _pickFolder,
-              ),
+              child: _actionTile(theme,
+                  icon: Icons.folder_copy_rounded,
+                  title: '传文件夹',
+                  subtitle: '保留目录结构',
+                  onTap: _pickFolder),
             ),
             const SizedBox(width: 12),
             Expanded(
-              child: _actionTile(
-                theme,
-                icon: Icons.download_rounded,
-                title: '从电脑下载',
-                subtitle: '图片进相册',
-                onTap: _pickFromPc,
-              ),
+              child: _actionTile(theme,
+                  icon: Icons.download_rounded,
+                  title: '从电脑下载',
+                  subtitle: '图片进相册',
+                  onTap: _pickFromPc),
             ),
           ],
         ),
@@ -1152,14 +1293,12 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _actionTile(
-    ThemeData theme, {
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    bool primary = false,
-    VoidCallback? onTap,
-  }) {
+  Widget _actionTile(ThemeData theme,
+      {required IconData icon,
+      required String title,
+      required String subtitle,
+      bool primary = false,
+      VoidCallback? onTap}) {
     final cs = theme.colorScheme;
     final bg = primary ? cs.primaryContainer : cs.surfaceContainerLowest;
     final fg = primary ? cs.onPrimaryContainer : cs.onSurface;
@@ -1183,28 +1322,20 @@ class _HomePageState extends State<HomePage> {
               Container(
                 width: 34,
                 height: 34,
-                decoration: BoxDecoration(
-                  color: iconBg,
-                  borderRadius: BorderRadius.circular(11),
-                ),
+                decoration: BoxDecoration(color: iconBg, borderRadius: BorderRadius.circular(11)),
                 child: Icon(icon, size: 18, color: iconFg),
               ),
               const SizedBox(height: 12),
-              Text(
-                title,
-                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600, color: fg),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              Text(title,
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600, color: fg),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
               const SizedBox(height: 2),
-              Text(
-                subtitle,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: primary ? fg : cs.onSurfaceVariant,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              Text(subtitle,
+                  style: theme.textTheme.labelSmall
+                      ?.copyWith(color: primary ? fg : cs.onSurfaceVariant),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
             ],
           ),
         ),
@@ -1212,7 +1343,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 上传中的进度卡
   Widget _progressCard(ThemeData theme) {
     final cs = theme.colorScheme;
     return _panel(
@@ -1225,27 +1355,18 @@ class _HomePageState extends State<HomePage> {
               Icon(Icons.cloud_upload_rounded, color: cs.primary, size: 20),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  '正在传输',
-                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                ),
-              ),
-              Text(
-                '${(_progress * 100).toStringAsFixed(0)}%',
-                style: theme.textTheme.labelLarge?.copyWith(
-                  color: cs.primary,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
+                  child: Text('正在传输',
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
+              Text('${(_progress * 100).toStringAsFixed(0)}%',
+                  style: theme.textTheme.labelLarge
+                      ?.copyWith(color: cs.primary, fontWeight: FontWeight.w700)),
             ],
           ),
           const SizedBox(height: 4),
-          Text(
-            _progressName,
-            style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+          Text(_progressName,
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis),
           const SizedBox(height: 12),
           ClipRRect(
             borderRadius: BorderRadius.circular(999),
@@ -1273,11 +1394,8 @@ class _HomePageState extends State<HomePage> {
               Icon(Icons.rule_folder_rounded, color: cs.primary, size: 20),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  '电脑落盘规则',
-                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                ),
-              ),
+                  child: Text('电脑落盘规则',
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
               TextButton.icon(
                 onPressed: _pickTarget,
                 icon: const Icon(Icons.edit_outlined, size: 16),
@@ -1286,13 +1404,12 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
           const SizedBox(height: 2),
-          Text(
-            '文件到了电脑，自动按类型归到这些文件夹，不用每次选：',
-            style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-          ),
+          Text('文件到了电脑，自动按类型归到这些文件夹，不用每次选：',
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
           const SizedBox(height: 12),
           if (rules.isEmpty)
-            Text('（读不到规则）', style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant))
+            Text('（读不到规则）',
+                style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant))
           else
             ...rules.map((r) {
               final name = (r['name'] ?? '').toString();
@@ -1303,9 +1420,7 @@ class _HomePageState extends State<HomePage> {
                 margin: const EdgeInsets.only(bottom: 8),
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 decoration: BoxDecoration(
-                  color: cs.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(13),
-                ),
+                    color: cs.surfaceContainerHigh, borderRadius: BorderRadius.circular(13)),
                 child: Row(
                   children: [
                     Icon(_ruleIcon(name), size: 18, color: cs.primary),
@@ -1314,16 +1429,12 @@ class _HomePageState extends State<HomePage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            name,
-                            style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
-                          ),
-                          Text(
-                            ext,
-                            style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                          Text(name,
+                              style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600)),
+                          Text(ext,
+                              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
                         ],
                       ),
                     ),
@@ -1332,16 +1443,12 @@ class _HomePageState extends State<HomePage> {
                     const SizedBox(width: 6),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 96),
-                      child: Text(
-                        dir,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: cs.primary,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.right,
-                      ),
+                      child: Text(dir,
+                          style: theme.textTheme.labelSmall
+                              ?.copyWith(fontWeight: FontWeight.w700, color: cs.primary),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right),
                     ),
                   ],
                 ),
@@ -1349,16 +1456,12 @@ class _HomePageState extends State<HomePage> {
             }),
           if (_targetRel.isNotEmpty) ...[
             const SizedBox(height: 2),
-            Text(
-              '当前手动指定：$_displayTarget',
-              style: theme.textTheme.labelSmall?.copyWith(color: cs.tertiary),
-            ),
+            Text('当前手动指定：$_displayTarget',
+                style: theme.textTheme.labelSmall?.copyWith(color: cs.tertiary)),
           ],
           const SizedBox(height: 10),
-          Text(
-            '改规则：改电脑上 phone-bridge/server/rules.json 后重启服务。',
-            style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-          ),
+          Text('改规则：改电脑上 phone-bridge/server/rules.json 后重启服务。',
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
         ],
       ),
     );
@@ -1372,39 +1475,352 @@ class _HomePageState extends State<HomePage> {
     return Icons.insert_drive_file_outlined;
   }
 
-  Widget _lockedHint(ThemeData theme) {
+  // ================= 第二栏：内容 =================
+
+  Widget _contentTab(ThemeData theme) {
     final cs = theme.colorScheme;
-    return _panel(
-      theme,
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 24),
-      child: Column(
-        children: [
-          Container(
-            width: 52,
-            height: 52,
-            decoration: BoxDecoration(
-              color: cs.surfaceContainerHigh,
-              borderRadius: BorderRadius.circular(17),
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _contentChip(theme, 0, Icons.swap_vert_rounded, '中转文件', _history.length + _reverseHistory.length),
             ),
-            child: Icon(Icons.lock_outline_rounded, color: cs.onSurfaceVariant, size: 26),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _contentChip(theme, 1, Icons.star_outline_rounded, '星标文件', _starred.length),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (_contentSubIndex == 0) ...[
+          _sectionHeader(theme, '中转文件', '本次会话的传输记录', Icons.swap_vert_rounded),
+          const SizedBox(height: 10),
+          _panel(
+            theme,
+            child: Row(
+              children: [
+                Icon(Icons.folder_open_rounded, color: cs.primary, size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('浏览电脑上的文件',
+                          style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600)),
+                      Text('图片存相册，其他存「文件」',
+                          style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                    ],
+                  ),
+                ),
+                FilledButton.tonal(
+                  onPressed: _conn == ConnState.reachable ? _pickFromPc : null,
+                  child: const Text('打开'),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 14),
-          Text(
-            '先连上电脑',
-            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+          const SizedBox(height: 16),
+          if (_history.isEmpty && _reverseHistory.isEmpty)
+            _emptyState(theme, Icons.inbox_outlined, '还没有中转文件',
+                '连上电脑后传几个文件，\n这里会列出本次会话的传输记录。')
+          else ...[
+            ..._history.map((r) => _historyTile(r, showStar: true)),
+            if (_reverseHistory.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.only(left: 2, top: 6, bottom: 6),
+                child: Text('从电脑收到',
+                    style: theme.textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+              ),
+              ..._reverseHistory.map((r) => _historyTile(r, showStar: true)),
+            ],
+          ],
+        ] else ...[
+          _sectionHeader(theme, '星标文件', '点记录右侧星标即可收藏', Icons.star_outline_rounded),
+          const SizedBox(height: 10),
+          if (_starred.isEmpty)
+            _emptyState(theme, Icons.star_border_rounded, '还没有星标文件',
+                '在「中转文件」里点记录右侧的星标，\n收藏会一直保留在手机上。')
+          else
+            ..._starred.map((f) => _starredTile(f, theme)),
+        ],
+      ],
+    );
+  }
+
+  Widget _contentChip(ThemeData theme, int idx, IconData icon, String label, int count) {
+    final cs = theme.colorScheme;
+    final active = _contentSubIndex == idx;
+    return Material(
+      color: active ? cs.primaryContainer : cs.surfaceContainerLowest,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => setState(() => _contentSubIndex = idx),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: active ? cs.primary : cs.outlineVariant),
           ),
-          const SizedBox(height: 6),
-          Text(
-            '完成「测试连通性」、确认目的主机在线后，\n传图片、传文件和下载入口就会出现。',
-            style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            textAlign: TextAlign.center,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 18, color: active ? cs.onPrimaryContainer : cs.primary),
+              const SizedBox(width: 8),
+              Text(label,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: active ? cs.onPrimaryContainer : cs.onSurface)),
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: active ? cs.primary : cs.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text('$count',
+                    style: theme.textTheme.labelSmall
+                        ?.copyWith(color: active ? cs.onPrimary : cs.onSurfaceVariant)),
+              ),
+            ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveStarred() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefsStarredKey, jsonEncode(_starred.map((e) => e.toJson()).toList()));
+  }
+
+  bool _isStarred(String name) => _starred.any((f) => f.name == name);
+
+  Future<void> _toggleStar(UploadRecord r) async {
+    setState(() {
+      if (_isStarred(r.name)) {
+        _starred.removeWhere((f) => f.name == r.name);
+      } else {
+        _starred.insert(0, StarredFile(name: r.name, dir: r.dir, size: r.size, path: r.path));
+      }
+    });
+    await _saveStarred();
+    _toast(_isStarred(r.name) ? '已加入星标' : '已取消星标');
+  }
+
+  Widget _starredTile(StarredFile f, ThemeData theme) {
+    final cs = theme.colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        leading: Container(
+          width: 32,
+          height: 32,
+          decoration: BoxDecoration(
+            color: cs.tertiaryContainer,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Icon(Icons.star_rounded, size: 18, color: cs.onTertiaryContainer),
+        ),
+        title: Text(f.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500)),
+        subtitle: Text('${f.dir} · ${_fmtSize(f.size)}',
+            style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+        trailing: IconButton(
+          tooltip: '取消星标',
+          icon: const Icon(Icons.star_border_rounded, size: 20),
+          onPressed: () async {
+            setState(() => _starred.removeWhere((e) => e.name == f.name));
+            await _saveStarred();
+          },
+        ),
+      ),
+    );
+  }
+
+  // ================= 第三栏：我的 =================
+
+  Widget _mineTab(ThemeData theme) {
+    final cs = theme.colorScheme;
+    final totalSent = _history.length;
+    final totalRecv = _reverseHistory.length;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        _panel(
+          theme,
+          child: Column(
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Icon(Icons.phone_iphone_rounded, color: cs.onPrimaryContainer, size: 28),
+              ),
+              const SizedBox(height: 12),
+              Text('我的设备',
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text('Phone Bridge 手机端 · 协议 v${_ping?.protocol ?? 5}',
+                  style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(child: _metricCard(theme, '本次已传', '$totalSent', Icons.upload_rounded)),
+            const SizedBox(width: 10),
+            Expanded(child: _metricCard(theme, '收到', '$totalRecv', Icons.download_rounded)),
+            const SizedBox(width: 10),
+            Expanded(child: _metricCard(theme, '星标', '${_starred.length}', Icons.star_rounded)),
+          ],
+        ),
+        const SizedBox(height: 20),
+        _sectionHeader(theme, '连接信息', '当前会话状态', Icons.info_outline_rounded),
+        const SizedBox(height: 10),
+        _panel(
+          theme,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _infoLine(theme, '连接状态', _connLabel()),
+              _infoLine(theme, '当前主机', _detailHost?.name ?? (_hosts.isEmpty ? '-' : _hosts.first.name)),
+              _infoLine(theme, '你的手机 IP', _ping?.clientIp ?? '-'),
+              _infoLine(theme, '常用主机', '${_hosts.length} 台'),
+              if (_ping != null && _ping!.certFingerprint.isNotEmpty)
+                _infoLine(theme, '证书指纹', _shortFp(_ping!.certFingerprint), onTap: _forgetFp),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        _sectionHeader(theme, '设置', '点击展开', Icons.settings_outlined),
+        const SizedBox(height: 10),
+        _panel(
+          theme,
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            children: [
+              ListTile(
+                leading: Icon(Icons.settings_outlined, color: cs.primary, size: 20),
+                title: Text('设置界面', style: theme.textTheme.bodyMedium),
+                subtitle: Text(_showSettings ? '已展开' : '证书、主机与收藏管理',
+                    style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                trailing: Icon(_showSettings ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    color: cs.onSurfaceVariant),
+                onTap: () => setState(() => _showSettings = !_showSettings),
+              ),
+              if (_showSettings) ...[
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.fingerprint_rounded, size: 20),
+                  title: Text('忘记证书指纹', style: theme.textTheme.bodyMedium),
+                  subtitle: Text('电脑端重装证书后使用',
+                      style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                  onTap: _forgetFp,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.delete_sweep_outlined, size: 20),
+                  title: Text('清空常用主机', style: theme.textTheme.bodyMedium),
+                  subtitle: Text('当前 ${_hosts.length} 台',
+                      style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                  onTap: _clearHosts,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.star_border_rounded, size: 20),
+                  title: Text('清空星标文件', style: theme.textTheme.bodyMedium),
+                  subtitle: Text('当前 ${_starred.length} 个',
+                      style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                  onTap: _clearStarred,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.info_outline_rounded, size: 20),
+                  title: Text('关于', style: theme.textTheme.bodyMedium),
+                  subtitle: Text('v1.0 · 局域网直连，不经云端',
+                      style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        Center(
+          child: Text('Phone Bridge v1.0 · 协议 v5',
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+        ),
+      ],
+    );
+  }
+
+  String _connLabel() => switch (_conn) {
+        ConnState.reachable => '已连接',
+        ConnState.wrongHost => '主机不符',
+        ConnState.unreachable => '离线',
+        ConnState.testing => '检测中',
+        _ => '未连接',
+      };
+
+  Widget _metricCard(ThemeData theme, String label, String value, IconData icon) {
+    final cs = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 16, color: cs.primary),
+          const SizedBox(height: 8),
+          Text(value,
+              style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700, color: cs.onSurface)),
+          const SizedBox(height: 2),
+          Text(label, style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
         ],
       ),
     );
   }
 
-  Widget _historyTile(UploadRecord r) {
+  Future<void> _clearHosts() async {
+    setState(() {
+      _hosts = [];
+      _detailHost = null;
+      _conn = ConnState.unknown;
+      _ping = null;
+      _connMsg = null;
+      _saveRoot = null;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefsHostsKey);
+    await prefs.remove(_prefsKey);
+    _toast('已清空常用主机');
+  }
+
+  Future<void> _clearStarred() async {
+    setState(() => _starred.clear());
+    await _saveStarred();
+    _toast('已清空星标文件');
+  }
+
+  // ================= 记录条目 =================
+
+  Widget _historyTile(UploadRecord r, {bool showStar = false}) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final ok = r.ok;
@@ -1425,18 +1841,13 @@ class _HomePageState extends State<HomePage> {
             color: ok ? cs.primaryContainer : cs.errorContainer,
             borderRadius: BorderRadius.circular(10),
           ),
-          child: Icon(
-            ok ? Icons.check_rounded : Icons.error_outline_rounded,
-            size: 18,
-            color: ok ? cs.onPrimaryContainer : cs.onErrorContainer,
-          ),
+          child: Icon(ok ? Icons.check_rounded : Icons.error_outline_rounded,
+              size: 18, color: ok ? cs.onPrimaryContainer : cs.onErrorContainer),
         ),
-        title: Text(
-          r.name,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
-        ),
+        title: Text(r.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500)),
         subtitle: Text(
           ok ? '${r.dir} · ${_fmtSize(r.size)} · ${_hhmm(r.at)}' : '失败：${r.error}',
           maxLines: 1,
@@ -1444,7 +1855,15 @@ class _HomePageState extends State<HomePage> {
           style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
         ),
         trailing: ok
-            ? null
+            ? (showStar
+                ? IconButton(
+                    tooltip: _isStarred(r.name) ? '取消星标' : '加入星标',
+                    icon: Icon(_isStarred(r.name) ? Icons.star_rounded : Icons.star_border_rounded,
+                        size: 20,
+                        color: _isStarred(r.name) ? cs.tertiary : cs.onSurfaceVariant),
+                    onPressed: () => _toggleStar(r),
+                  )
+                : null)
             : IconButton(
                 tooltip: '重试',
                 icon: const Icon(Icons.refresh_rounded, size: 20),
