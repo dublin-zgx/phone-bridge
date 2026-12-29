@@ -61,6 +61,14 @@ jobs:
             mkdir -p ios_gen/ios/ShareExtension
             cp ios_share/ShareExtension/* ios_gen/ios/ShareExtension/
             echo "已复制 ShareExtension 源码"
+            # 兜底：app extension 的 Info.plist 必须有 CFBundleExecutable，
+            # 且 GENERATE_INFOPLIST_FILE=NO 时 Xcode 不会自动注入；
+            # 缺了会在真机安装阶段报 MissingBundleExecutable（整个 App 装不上）。
+            PB=/usr/libexec/PlistBuddy
+            EP=ios_gen/ios/ShareExtension/Info.plist
+            $PB -c "Delete :CFBundleExecutable" "$EP" 2>/dev/null || true
+            $PB -c "Add :CFBundleExecutable string ShareExtension" "$EP"
+            echo "已确保 ShareExtension Info.plist 含 CFBundleExecutable"
           else
             echo "SHARE_EXTENSION=${SHARE_EXTENSION:-off}，跳过 ShareExtension"
           fi
