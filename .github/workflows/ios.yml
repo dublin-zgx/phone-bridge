@@ -23,7 +23,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 jobs:
   build-ios:
@@ -219,6 +220,24 @@ jobs:
             ios_gen_pbxproj.txt
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Publish IPA to GitHub Release (公开直链)
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IPA="$GITHUB_WORKSPACE/app/ios_gen/build/ios/app-unsigned.ipa"
+          if [ ! -f "$IPA" ]; then
+            echo "::error::IPA 不存在，跳过发布"
+            exit 0
+          fi
+          # 滚动 tag：删掉旧的再建新的，保证直链始终指向最新构建
+          gh release delete ios-latest --yes 2>/dev/null || true
+          gh release create ios-latest "$IPA" \
+            --title "Phone Bridge iOS（未签名 IPA，含分享扩展）" \
+            --notes "自动构建产物。Windows 上用 Sideloadly + 免费 Apple ID 签名安装到 iPhone。" \
+            --prerelease
+          echo "::notice::下载直链：https://github.com/${{ github.repository }}/releases/download/ios-latest/app-unsigned.ipa"
 
       - name: Dump build tree for debugging
         if: always()
