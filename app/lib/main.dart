@@ -132,6 +132,9 @@ class _HomePageState extends State<HomePage> {
   int _contentSubIndex = 0; // 0 中转文件 / 1 星标文件
   bool _showSettings = false;
   final List<StarredFile> _starred = [];
+  FsListing? _fsListing; // 电脑端当前目录列表（内容页展示）
+  bool _fsLoading = false;
+  String? _fsError;
 
   @override
   void initState() {
@@ -375,6 +378,7 @@ class _HomePageState extends State<HomePage> {
       });
       await _saveUrl();
       await _rememberHost(url, p.name);
+      await _loadFs();
     } on SocketException {
       if (!mounted) return;
       setState(() {
@@ -1477,6 +1481,136 @@ class _HomePageState extends State<HomePage> {
 
   // ================= 第二栏：内容 =================
 
+  /// 读取电脑端保存目录（含文件），供「内容」页直接展示
+  Future<void> _loadFs([String? path]) async {
+    if (_saveRoot == null || _saveRoot!.isEmpty) return;
+    setState(() {
+      _fsLoading = true;
+      _fsError = null;
+    });
+    try {
+      final api = BridgeApi(_normUrl(), fingerprint: await _fpFor(_normUrl()));
+      final listing = await api.listDir(
+        _normalizeFsPath(path ?? _saveRoot!),
+        includeFiles: true,
+      );
+      if (!mounted) return;
+      setState(() => _fsListing = listing);
+    } catch (e) {
+      if (mounted) setState(() => _fsError = '$e');
+    } finally {
+      if (mounted) setState(() => _fsLoading = false);
+    }
+  }
+
+  /// 电脑文件浏览器：直接列出目录和文件，不用弹选择框
+  Widget _fsBrowser(ThemeData theme) {
+    final cs = theme.colorScheme;
+    final listing = _fsListing;
+    return _panel(
+      theme,
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.folder_open_rounded, color: cs.primary, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('电脑上的文件',
+                        style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600)),
+                    Text(listing?.path ?? (_saveRoot ?? '未连接电脑'),
+                        style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              if (_fsLoading)
+                const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              else
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed: _conn == ConnState.reachable ? () => _loadFs() : null,
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                ),
+            ],
+          ),
+          if (listing != null && listing.parent.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            TextButton.icon(
+              onPressed: _fsLoading ? null : () => _loadFs(listing.parent),
+              icon: const Icon(Icons.arrow_upward_rounded, size: 16),
+              label: const Text('上一级'),
+            ),
+          ],
+          if (_fsError != null) ...[
+            const SizedBox(height: 6),
+            Text(_fsError!, style: theme.textTheme.labelSmall?.copyWith(color: cs.error)),
+          ],
+          const SizedBox(height: 4),
+          if (listing == null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Center(
+                child: Text(
+                  _conn == ConnState.reachable ? '点右上角刷新，载入电脑上的文件' : '先在「连接」里连上电脑',
+                  style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            )
+          else if (listing.items.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Center(
+                child: Text('这个目录里没有文件',
+                    style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+              ),
+            )
+          else
+            ...listing.items.map((it) => _fsTile(it, theme)),
+          const SizedBox(height: 4),
+          Text('点文件即下载：图片进相册，其他进「文件」',
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+        ],
+      ),
+    );
+  }
+
+  Widget _fsTile(FsItem it, ThemeData theme) {
+    final cs = theme.colorScheme;
+    return ListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      leading: Icon(
+        it.isDir
+            ? Icons.folder_outlined
+            : (it.isImage ? Icons.image_outlined : Icons.insert_drive_file_outlined),
+        color: it.isDir ? cs.tertiary : cs.primary,
+        size: 20,
+      ),
+      title: Text(it.name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w500)),
+      subtitle: it.isDir
+          ? null
+          : Text(
+              it.isImage ? '图片 · ${_fmtSize(it.size)} · 存相册' : '${_fmtSize(it.size)} · 存「文件」',
+              style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+      trailing: Icon(it.isDir ? Icons.chevron_right_rounded : Icons.download_outlined,
+          size: 18, color: cs.onSurfaceVariant),
+      onTap: _fsLoading
+          ? null
+          : (it.isDir ? () => _loadFs(it.path) : () => _runDownload(it)),
+    );
+  }
+
   Widget _contentTab(ThemeData theme) {
     final cs = theme.colorScheme;
     return ListView(
@@ -1497,30 +1631,7 @@ class _HomePageState extends State<HomePage> {
         if (_contentSubIndex == 0) ...[
           _sectionHeader(theme, '中转文件', '本次会话的传输记录', Icons.swap_vert_rounded),
           const SizedBox(height: 10),
-          _panel(
-            theme,
-            child: Row(
-              children: [
-                Icon(Icons.folder_open_rounded, color: cs.primary, size: 20),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('浏览电脑上的文件',
-                          style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600)),
-                      Text('图片存相册，其他存「文件」',
-                          style: theme.textTheme.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
-                    ],
-                  ),
-                ),
-                FilledButton.tonal(
-                  onPressed: _conn == ConnState.reachable ? _pickFromPc : null,
-                  child: const Text('打开'),
-                ),
-              ],
-            ),
-          ),
+          _fsBrowser(theme),
           const SizedBox(height: 16),
           if (_history.isEmpty && _reverseHistory.isEmpty)
             _emptyState(theme, Icons.inbox_outlined, '还没有中转文件',
