@@ -16,6 +16,15 @@
   <string>1.0.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>需要访问局域网，才能自动找到电脑并把分享的内容传过去。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>NSExtension</key>
   <dict>
     <key>NSExtensionAttributes</key>
