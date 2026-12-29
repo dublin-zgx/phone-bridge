@@ -177,19 +177,16 @@ jobs:
           tail -40 /tmp/build.log
           echo "flutter build rc=$BUILD_RC"
           echo "::error::DIAG3 build_rc=$BUILD_RC"
-          # 失败时把最关键的报错行写进 annotation（匿名也能读到）
+          # 失败时只把「报错行」写进 annotation。
+          # 整份 log 每行一条注解会撞上 GitHub 的注解上限，关键错误反被截掉。
           if [ $BUILD_RC -ne 0 ]; then
-            # 把整份 log 压成一个注解（每行一个注解会被 GitHub 截断；合并成 1 条 64KB 以内）
-            echo "::error::BUILDLOG_BEGIN"
-            while IFS= read -r line; do
-              echo "::error::L|${line}"
-            done < /tmp/build.log
-            echo "::error::BUILDLOG_END lines=$(wc -l < /tmp/build.log)"
-            # 用 -v 重跑一次，拿 xcodebuild 的依赖循环细节（谁依赖谁）
-            flutter build ios --release --no-codesign -v > /tmp/buildv.log 2>&1 || true
-            grep -n -iE "cycle|target .* depends|dependency" /tmp/buildv.log | head -60 | sed 's/^/V|/' | while IFS= read -r line; do
-              echo "::error::VLOG ${line}"
-            done
+            echo "::error::BUILDLOG_LINES=$(wc -l < /tmp/build.log)"
+            grep -n -iE "error:|error |fatal|failed|failure|cannot|undefined|no such|undeclared|invalid|xcodebuild|✗|EXIT" /tmp/build.log \
+              | tail -45 | sed 's/^/ERR|/' | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+            echo "--- 日志末尾 40 行 ---"
+            tail -40 /tmp/build.log
           fi
           exit $BUILD_RC
 
