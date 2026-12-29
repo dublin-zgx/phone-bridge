@@ -338,8 +338,8 @@ def main():
     DesktopApp(args).run()
 
 
-if __name__ == "__main__":
-    main()
+# 注意：main() 的调用放在文件最末尾（托盘/自启等定义之后）。
+# 若放在这里，Gui 构建时会引用尚未定义的 is_autostart_enabled / TrayIcon 而闪退。
 
 
 # ============================================================
@@ -475,3 +475,7 @@ def is_autostart_enabled():
                 return False
     except Exception:
         return False
+
+
+if __name__ == "__main__":
+    main()
