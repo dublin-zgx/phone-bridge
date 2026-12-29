@@ -169,7 +169,9 @@ class DesktopApp:
         server.images_dir = images
         server.files_dir = files
         server.tmp_dir = tmp
-        server.uploads = {}
+        store = bs.bc.BridgeStore(root)
+        server.store = store
+        server.uploads = store.restore_uploads(tmp)
         server.address = ips[0] if ips else ""
         server.lan_ips = ips
         server.https_enabled = False
@@ -204,7 +206,10 @@ class DesktopApp:
         self.status_detail = (f"证书指纹：{server.cert_fingerprint}" if server.cert_fingerprint else "HTTP 模式（未加密）")
         self.status_var.set("运行中")
         self.status_label.configure(foreground="#1a7f37")
-        self.footer_var.set(f"保存根目录：{root}    端口：{self._port}    {self.status_detail}")
+        q = store.queue_status()
+        wl = "开" if store.whitelist().get("enabled") else "关"
+        extra = f"    历史 {q['history']} 条 · 待续传 {q['pending']} · 白名单{wl}"
+        self.footer_var.set(f"保存根目录：{root}    端口：{self._port}    {self.status_detail}{extra}")
         self._fill_rules()
         self._last_len = -1  # 强制刷新列表
 

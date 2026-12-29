@@ -14,6 +14,12 @@ app/build/
 **/*.xcworkspace
 **/*.xcuserstate
 
+# 本地交付物：安装包与编出来的 IPA 只在本机用，不进仓库
+*.exe
+*.ipa
+__pycache__/
+*.pyc
+
 # 系统/编辑器
 .DS_Store
 Thumbs.db

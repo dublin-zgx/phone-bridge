@@ -12,6 +12,8 @@ Phone Bridge - 电脑端中转服务
 """
 
 import argparse
+
+import bridge_core as bc
 import hashlib
 import json
 import mimetypes
@@ -63,18 +65,7 @@ def load_rules(root: Path):
             data = json.loads(cand.read_text(encoding="utf-8"))
             rules = data.get("rules") if isinstance(data, dict) else data
             if isinstance(rules, list) and rules:
-                cleaned = []
-                for r in rules:
-                    if not isinstance(r, dict):
-                        continue
-                    name = str(r.get("name", "")).strip()
-                    d = str(r.get("dir", "")).strip()
-                    match = r.get("match") or []
-                    if not isinstance(match, list):
-                        match = []
-                    match = [str(x).strip().lower() for x in match if str(x).strip()]
-                    if name and d:
-                        cleaned.append({"name": name, "match": match, "dir": d})
+                cleaned = bc.clean_rules(rules)
                 if cleaned:
                     _rules = cleaned
                     return True
@@ -83,19 +74,9 @@ def load_rules(root: Path):
     return False
 
 
-def rule_for(filename: str):
-    """按 rules.json 的规则挑一个目标子目录（返回相对保存根目录的目录名）。"""
-    ext = os.path.splitext(filename)[1].lower()
-    star_rule = None
-    for r in _rules:
-        match = r.get("match") or []
-        if "*" in match and star_rule is None:
-            star_rule = r
-        if ext and ext in match:
-            return r.get("dir") or "文件"
-    if star_rule is not None:
-        return star_rule.get("dir") or "文件"
-    return "文件"
+def rule_for(filename: str, ctx: dict = None):
+    """按 rules.json 挑一个目标子目录（兼容旧签名；内部走规则引擎）。"""
+    return bc.rule_dir(_rules, filename, ctx or {})
 
 _state_lock = threading.Lock()
 _recent = []
@@ -336,7 +317,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, X-Pb-Meta, X-Pb-File-Name, X-Pb-File-Id",
+            "Content-Type, X-Pb-Meta, X-Pb-File-Name, X-Pb-File-Id, X-Pb-Device, X-Pb-Pin",
         )
 
     def _send_json(self, code, obj):
@@ -442,9 +423,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/recent":
-            with _state_lock:
-                items = list(_recent[-50:])
+            store = getattr(self.server, "store", None)
+            items = store.recent(50) if store else list(_recent[-50:])
             self._send_json(200, {"ok": True, "items": items})
+            return
+
+        if path == "/api/queue":
+            store = getattr(self.server, "store", None)
+            self._send_json(200, store.queue_status() if store else {"ok": True, "pending": 0, "items": []})
             return
 
         if path == "/api/fs/list":
@@ -460,6 +446,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+
+        # 设备白名单：默认关闭即全放行；开启后按 IP / 设备名 / PIN 校验
+        store = getattr(self.server, "store", None)
+        if store and (path.startswith("/api/upload") or path.startswith("/api/folder")):
+            meta = self._meta()
+            ok, reason = store.check_access(
+                self.client_address[0],
+                self.headers.get("X-Pb-Device", "") or str(meta.get("device", "")),
+                self.headers.get("X-Pb-Pin", "") or str(meta.get("pin", "")),
+            )
+            if not ok:
+                self._send_json(403, {"ok": False, "error": f"设备未授权：{reason}"})
+                return
 
         if path == "/api/upload":
             self._handle_upload()
@@ -641,7 +640,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         print(f"[{now_str()}] 已发送 → {res}  ({size} bytes)")
 
     # ---------- 解析上传目标目录 ----------
-    def _resolve_target_dir(self, meta) -> tuple:
+    def _resolve_target_dir(self, meta, ctx=None) -> tuple:
         """按规则落盘，返回 (目录 Path, 相对根目录的显示名)。
         - 默认走 rules.json 的「类型 → 子目录」映射（图片进 图片/、文档进 文件/文档/ …）；
         - meta 带 target 时（高级用法），落到该相对目录；
@@ -654,7 +653,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not rel:
             # 类型驱动：按文件名扩展名查规则
             name = sanitize_filename(meta.get("name", ""))
-            rel = sanitize_relpath(rule_for(name)) or "文件"
+            rel = sanitize_relpath(rule_for(name, ctx or {})) or "文件"
         dest = (root / rel).resolve()
         if not is_under(dest, root):
             return root, "."
@@ -760,7 +759,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "received": 0,
                     "path": part_path,
                     "meta": meta,
+                    "createdAt": now_str(),
+                    "retries": 0,
                 }
+        store = getattr(self.server, "store", None)
+        if store:
+            store.save_uploads(self.server.uploads, tmp_dir)
 
         self._send_json(200, {
             "ok": True,
@@ -799,6 +803,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         with _state_lock:
             info["received"] = max(info["received"], offset + len(data))
             received = info["received"]
+        store = getattr(self.server, "store", None)
+        if store:
+            store.save_uploads(self.server.uploads, self.server.tmp_dir)
 
         self._send_json(200, {"ok": True, "uploadId": upload_id, "received": received})
 
@@ -809,12 +816,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         with _state_lock:
             info = self.server.uploads.pop(upload_id, None)
+        store = getattr(self.server, "store", None)
+        if store:
+            store.save_uploads(self.server.uploads, self.server.tmp_dir)
         if not info:
+            if store:
+                store.mark_failed(upload_id, "unknown uploadId")
             self._send_json(404, {"ok": False, "error": "unknown uploadId"})
             return
 
         part = info["path"]
         if not part.exists():
+            if store:
+                store.mark_failed(upload_id, "part missing")
             self._send_json(400, {"ok": False, "error": "part missing"})
             return
 
@@ -831,6 +845,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _store_file(self, filename, data, meta=None):
         meta = meta or {}
         filename = sanitize_filename(filename)
+        ctx = {
+            "name": filename,
+            "size": len(data),
+            "clientIp": self.client_address[0],
+            "time": now_str(),
+        }
 
         folder = (meta.get("folder") or "").strip()
         if folder:
@@ -845,11 +865,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             rel = f"{base_rel}/{rel_path}".replace("\\", "/") if base_rel != "." else rel_path
             target = ensure_unique(dest_dir, os.path.basename(rel_path))
         else:
-            dest_dir, rel = self._resolve_target_dir(meta)
+            dest_dir, rel = self._resolve_target_dir(meta, ctx)
             dest_dir.mkdir(parents=True, exist_ok=True)
             target = ensure_unique(dest_dir, filename)
 
         target.write_bytes(data)
+
+        store = getattr(self.server, "store", None)
+        digest = bc.sha256_bytes(data)
+        ctx["name"] = target.name
+        duplicate = store.has_hash(digest) if store else False
+        rule = bc.match_rule(_rules, filename, ctx) or {}
 
         record = {
             "name": target.name,
@@ -858,13 +884,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "path": str(target),
             "size": len(data),
             "time": now_str(),
+            "sha256": digest,
+            "duplicate": duplicate,
+            "clientIp": self.client_address[0],
         }
+        if store:
+            store.add_history(record)
         with _state_lock:
             _recent.append(record)
             if len(_recent) > 200:
                 del _recent[: len(_recent) - 200]
 
-        print(f"[{now_str()}] 已保存 -> {target}  ({len(data)} bytes)")
+        # 规则动作（解压 / 复制 / 通知 / 自定义命令），失败不影响上传结果
+        if store and rule.get("action"):
+            record["actions"] = bc.run_actions(rule, target, store, self.server.save_root, ctx)
+
+        print(f"[{now_str()}] 已保存 -> {target}  ({len(data)} bytes)"
+              + ("  [内容重复]" if duplicate else ""))
         return record
 
     # ---------- 兜底网页（电脑端查看 + 手机浏览器可直接上传） ----------
@@ -988,7 +1024,9 @@ def main():
     server.images_dir = images_dir
     server.files_dir = files_dir
     server.tmp_dir = tmp_dir
-    server.uploads = {}
+    store = bc.BridgeStore(root)
+    server.store = store
+    server.uploads = store.restore_uploads(tmp_dir)
     server.address = ips[0] if ips else ""
     server.lan_ips = ips
     server.https_enabled = False
@@ -1033,6 +1071,10 @@ def main():
     print("-" * 60)
     print("  保持本窗口开启；手机与电脑需在同一个 Wi-Fi 或热点下。")
     print("  手机端可先「测试连通性」，再改目标文件夹，再上传。")
+    q = store.queue_status()
+    print(f"  传输历史: {q['history']} 条（.pb/history.json）  待续传: {q['pending']} 个")
+    wl = store.whitelist()
+    print(f"  设备白名单: {'开启' if wl.get('enabled') else '关闭'}（.pb/settings.json）")
     if discovery_ok:
         print("  UDP 自动发现已开启：手机开热点、电脑连热点时，手机端可自动找到本机。")
     else:
